@@ -200,7 +200,7 @@ class CalibratePanel(QtWidgets.QWidget):
                                 f"{x[0]:.4f} - {x[-1]:.4f} cm<sup>-1</sup>")
         self.f_low.setText(f"{x[0]:.4f}")
         self.f_high.setText(f"{x[-1]:.4f}")
-        self.zero.setChecked(x[-1] >= 1000)       # as calibration.py: through 0 above FIR
+        self.zero.setChecked(bool(x[-1] >= 1000))   # as calibration.py: through 0 above FIR
         self.refs = K.list_references(self.reference_folder())
         self.fill_tree()
         self.find_peaks()

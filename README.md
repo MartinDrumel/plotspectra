@@ -25,6 +25,11 @@ pip install numpy "matplotlib>=3.6" scipy pandas PyQt6
 python plotSpectraGUI.py
 ```
 
+When started this way, PlotSpectra first checks the packages it needs; if some
+are missing it lists them with the `pip install` command and offers to install
+them (in the terminal, or in a small window when started by a double click).
+You can also run the check alone with `python dependencies.py`.
+
 PyQt6 is installed by default. If you already use PyQt5 or PySide (for example
 with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
 

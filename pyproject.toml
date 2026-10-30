@@ -21,7 +21,7 @@ plotspectra = "plotSpectraGUI:main"
 
 [tool.setuptools]
 py-modules = [
-    "plotSpectraGUI", "functionsPlots", "manipulations",
+    "plotSpectraGUI", "dependencies", "functionsPlots", "manipulations",
     "duplicates", "duplicatesPanel", "baseline", "baselinePanel",
     "catconv", "simulatePanel", "calibration", "calibratePanel",
 ]

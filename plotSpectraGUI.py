@@ -16,6 +16,11 @@ import json
 import shutil
 import re
 
+# the other modules of PlotSpectra live next to this script: importable from anywhere
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dependencies  # noqa: E402   (standard library only)
+dependencies.check()       # missing packages: offer to install them, before importing them
+
 import numpy as np
 import matplotlib as mpl
 from matplotlib.figure import Figure
@@ -27,8 +32,6 @@ from matplotlib.backends.backend_qtagg import (
     NavigationToolbar2QT as NavigationToolbar,
 )
 
-# functionsPlots.py lives next to this script: make it importable from anywhere
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from functionsPlots import read_spectrum  # noqa: E402
 import manipulations as M  # noqa: E402
 from duplicatesPanel import DuplicatesPanel  # noqa: E402
@@ -3571,6 +3574,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.redraw()
 
     def open_tool(self, panel):
+        if panel in (self.base_panel, self.cal_panel) and not dependencies.installed("scipy"):
+            QtWidgets.QMessageBox.warning(self, APP_NAME, dependencies.missing_message("scipy"))
+            return
         if panel is self.sim_panel:
             if not any(f.kind == "catalog" for f in self.files):
                 QtWidgets.QMessageBox.information(self, "Simulate", "Load a catalog first.")
