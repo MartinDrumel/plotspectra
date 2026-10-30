@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plotspectra"
+version = "0.1.0"
+description = "Qt GUI to plot, process and calibrate spectra and line catalogs"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "matplotlib>=3.6",
+    "scipy",
+    "pandas",
+    "PyQt6",
+]
+
+[project.scripts]
+plotspectra = "plotSpectraGUI:main"
+
+[tool.setuptools]
+py-modules = [
+    "plotSpectraGUI", "functionsPlots", "manipulations",
+    "duplicates", "duplicatesPanel", "baseline", "baselinePanel",
+    "catconv", "simulatePanel", "calibration", "calibratePanel",
+]
+
+[tool.setuptools.data-files]
+"share/plotspectra/CalibrationReferences" = ["CalibrationReferences/*"]

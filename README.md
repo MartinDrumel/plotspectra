@@ -1,0 +1,65 @@
+# PlotSpectra
+
+A Qt application to display, process and calibrate spectra and line catalogs.
+It runs on Windows, Linux and macOS, with PyQt6, PySide6, PyQt5 or PySide2.
+
+## Installation
+
+```bash
+pip install git+https://github.com/MartinDrumel/plotspectra.git
+```
+
+Then start it with:
+
+```bash
+plotspectra
+```
+
+You can also give files or a saved project on the command line:
+`plotspectra scan1.txt scan2.txt` or `plotspectra project.json`.
+
+Without installing, from a copy of this folder:
+
+```bash
+pip install numpy "matplotlib>=3.6" scipy pandas PyQt6
+python plotSpectraGUI.py
+```
+
+PyQt6 is installed by default. If you already use PyQt5 or PySide (for example
+with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
+
+## What it does
+
+- **Files**: spectra (MHz, GHz, THz, cm⁻¹, µm), AM/FM lock-in scans (X, Y, R),
+  DFG scans, FT-IR transmission/transmittance/absorbance (including Bruker
+  `.dpt` exports), multi-column tables (X and Y columns chosen in the GUI),
+  line catalogs (`.cat`, `.mrg`, HITRAN `.par`).
+- **Display**: overlap or stack, stack per file type, normalization, units,
+  zoom on a range; figures saved as PNG/PDF; projects saved as JSON.
+- **Manipulate**: average, concatenate, cut, straight line, calculator,
+  duplicate cleaning, baseline correction, simulation of a catalog spectrum.
+  Every action can be undone; results are written in a `Processed` subfolder
+  next to the original files.
+- **Calibrate**: shift or transform the frequency axis with a function, or
+  calibrate it against reference lines (peak finder, matching, linear fit with
+  outlier rejection).
+
+## Calibration references
+
+The reference line lists are in `CalibrationReferences/`. Files are named
+`<molecule>_<source>_<range>` (e.g. `h2o_Matsushima_FIR.txt`,
+`CO2_HITRAN_800-4400.par`) and grouped by molecule in the Calibrate tab.
+
+`SO2_HITRAN_0-650_allIso.par` is too large for this repository. Download HITRAN
+lists from <https://hitran.org/lbl/> (".par" 160-character format) and put them
+in the folder. To use a folder elsewhere, set the environment variable
+`PLOTSPECTRA_REFERENCES` to its path.
+
+## Files
+
+| File | Content |
+| --- | --- |
+| `plotSpectraGUI.py` | the application |
+| `manipulations.py`, `duplicates.py`, `baseline.py`, `catconv.py`, `calibration.py` | processing (no GUI) |
+| `*Panel.py` | the tool tabs (duplicates, baseline, simulation, calibration) |
+| `functionsPlots.py`, `plotSpectra.py` | the original reading functions and command-line plotting script |

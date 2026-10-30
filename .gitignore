@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Measured data and results stay local
+Spectra/
+Processed/
+*.pdf
+*.png
+
+# Reference files too large for GitHub (> 50 MB)
+CalibrationReferences/SO2_HITRAN_0-650_allIso.par
