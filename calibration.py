@@ -22,7 +22,7 @@ import numpy as np
 
 
 # ---------------------------------------------------------------- function
-def _tokens(expr):
+def _tokens(expr, names=None):
     expr = (expr.replace("−", "-").replace("×", "*").replace("÷", "/")
             .replace("^", "**"))
     pat = re.compile(r"\s*(?:(\*\*)|((?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|([a-zA-Z_]\w*)|([-+*/()]))")
@@ -34,6 +34,13 @@ def _tokens(expr):
         if not m:
             raise ValueError(f"Unexpected “{expr[pos:].strip()[0]}”.")
         power, num, name, op = m.groups()
+        if name is not None and names is not None:      # named variables
+            key = name.lower()
+            if key not in names:
+                raise ValueError(f"Unknown name “{name}” (use {', '.join(sorted(names))}).")
+            out.append(("var", key))
+            pos = m.end()
+            continue
         if name is not None and name.lower() not in ("x", "f", "nu"):
             raise ValueError(f"Unknown name “{name}” (use x for the frequency).")
         out.append("**" if power else float(num) if num else "x" if name else op)
@@ -41,10 +48,14 @@ def _tokens(expr):
     return out
 
 
-def eval_function(expr, x):
+def eval_function(expr, x, variables=None):
     """Evaluate an expression of the frequency x (x, f or nu), with numbers,
-    + - * / ** (or ^) and parentheses, e.g. "x*(1-2.3e-7) - 0.0001"."""
-    toks = _tokens(expr)
+    + - * / ** (or ^) and parentheses, e.g. "x*(1-2.3e-7) - 0.0001".
+    With `variables` ({name: array}), the names are those variables instead
+    (case-insensitive) and x gives the shape of the result."""
+    names = {k.lower(): np.asarray(v, dtype=float) for k, v in variables.items()} \
+        if variables is not None else None
+    toks = _tokens(expr, names)
     if not toks:
         raise ValueError("Empty expression.")
     pos = [0]
@@ -67,6 +78,8 @@ def eval_function(expr, x):
             return t
         if t == "x":
             return x
+        if isinstance(t, tuple):
+            return names[t[1]]
         if t == "(":
             v = expr_()
             if take() != ")":
@@ -135,8 +148,10 @@ def parse_reference_name(path):
 
 
 def source_like(token):
-    """Tokens like 020-000 (vibrational bands) are part of the source."""
-    return bool(re.match(r"^\d{3}-\d{3}$", token))
+    """Tokens like 020-000 or 100-000 (vibrational bands, upper level first)
+    are part of the source; 620-700 is a range."""
+    m = re.match(r"^(\d{3})-(\d{3})$", token)
+    return bool(m) and int(m.group(1)) >= int(m.group(2))
 
 
 def list_references(folder):
@@ -148,6 +163,70 @@ def list_references(folder):
                     and "readme" not in name.lower():
                 refs.append(parse_reference_name(path))
     return refs
+
+
+FIRST_MOLECULES = ("H2O", "CO2")     # always proposed first, in this order
+# HITRAN lines kept: above this percentage of the strongest line of the
+# reference within the spectrum range. Water lines are strong: the useful ones
+# (not saturated in the spectra) are much weaker than the strongest.
+DEFAULT_CUTOFF_PERCENT = 1.0
+CUTOFF_PERCENT = {"H2O": 0.01}
+
+
+def default_cutoff(molecule):
+    return CUTOFF_PERCENT.get(molecule, DEFAULT_CUTOFF_PERCENT)
+
+
+def molecule_order(molecule, covers=True):
+    """Sort key: H2O, CO2, then the molecules covering the spectrum, by name."""
+    if molecule in FIRST_MOLECULES:
+        return (FIRST_MOLECULES.index(molecule), False, molecule)
+    return (len(FIRST_MOLECULES), not covers, molecule)
+
+
+def source_key(source):
+    """Source without band labels and tags: "Toth1993 020-000" -> "Toth1993",
+    "HITRAN allIso" -> "HITRAN"."""
+    words = [w for w in source.split() if not source_like(w) and w.lower() != "alliso"]
+    return " ".join(words) or "-"
+
+
+def merge_intervals(intervals):
+    out = []
+    for lo, hi in sorted(intervals):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [tuple(i) for i in out]
+
+
+def _fmt(v):
+    return f"{v:g}"
+
+
+def group_references(refs):
+    """Files of the same molecule and source merged into one reference:
+    [{"molecule", "source", "files": [ref dicts], "intervals": [(lo, hi)],
+      "unknown": True if a file has no range, "range": text}, ...]."""
+    groups = {}
+    for r in refs:
+        groups.setdefault((r["molecule"], source_key(r["source"])), []).append(r)
+    out = []
+    for (mol, src), files in groups.items():
+        known = [(r["lo"], r["hi"]) for r in files if r["lo"] is not None]
+        intervals = merge_intervals(known)
+        unknown = len(known) < len(files)
+        r = files[0]
+        if len(files) == 1 and r["lo"] is not None and not r["range"][:1].isdigit():
+            # FIR, MIR, ~1500 cm-1: the name and the range it stands for
+            text = f"{r['range'].replace(' cm-1', '')} ({_fmt(r['lo'])}\u2013{_fmt(r['hi'])} cm-1)"
+        else:
+            text = ", ".join(f"{_fmt(a)}\u2013{_fmt(b)}" for a, b in intervals)
+            text = (text + " cm-1" if text else "") + (", ?" if unknown else "")
+        out.append({"molecule": mol, "source": src, "files": files, "intervals": intervals,
+                    "unknown": unknown, "range": text or "?"})
+    return out
 
 
 def read_reference(path, cutoff=1e-22, lo=None, hi=None):

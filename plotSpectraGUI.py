@@ -15,6 +15,7 @@ import os
 import json
 import shutil
 import re
+import threading
 
 # the other modules of PlotSpectra live next to this script: importable from anywhere
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,9 +37,11 @@ from functionsPlots import read_spectrum  # noqa: E402
 import manipulations as M  # noqa: E402
 from duplicatesPanel import DuplicatesPanel  # noqa: E402
 from baselinePanel import BaselinePanel  # noqa: E402
+from baseline import RESULT_MODES as B_RESULT_MODES, PROFILE2_SOURCES as B_PROFILE2  # noqa: E402
 from simulatePanel import SimulatePanel  # noqa: E402
 import catconv  # noqa: E402
 import calibration as K  # noqa: E402
+import linedb  # noqa: E402
 from calibratePanel import CalibratePanel  # noqa: E402
 
 
@@ -62,7 +65,22 @@ Qt = QtCore.Qt
 
 
 class PlotNavigationToolbar(NavigationToolbar):
-    toolitems = [t for t in NavigationToolbar.toolitems if t[0] != "Home"]
+    """Matplotlib toolbar whose Home button shows the full spectral range. The
+    plot is redrawn often (new view, files, settings), so matplotlib's stored
+    home view would be out of date: Home calls the window instead."""
+
+    toolitems = [("Home", "Show the full spectral range", "home", "home")
+                 if t[0] == "Home" else t for t in NavigationToolbar.toolitems]
+
+    def __init__(self, canvas, parent, home=None):
+        self._home_callback = home
+        super().__init__(canvas, parent)
+
+    def home(self, *args):
+        if self._home_callback is not None:
+            self._home_callback()
+        else:
+            super().home(*args)
 QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction  # Qt6 / Qt5
 
 
@@ -81,11 +99,12 @@ APP_NAME = "PlotSpectra"
 PROJECT_VERSION = 1
 
 # conversion factor: value_in_unit * factor = value_in_MHz (linear units)
-UNIT_TO_MHZ = {"kHz": 1.0e-3, "MHz": 1.0, "GHz": 1.0e3, "THz": 1.0e6, "cm-1": 29979.2458}
+UNIT_TO_MHZ = {"Hz": 1.0e-6, "kHz": 1.0e-3, "MHz": 1.0, "GHz": 1.0e3, "THz": 1.0e6, "cm-1": 29979.2458}
 # wavelength in micrometers: nu (MHz) = C_UM_MHZ / lambda (um), and back
 C_UM_MHZ = 299792458.0
 UNITS = list(UNIT_TO_MHZ) + ["\u00b5m"]
 UNIT_AXIS_LABEL = {
+    "Hz": "Frequency /Hz",
     "kHz": "Frequency /kHz",
     "MHz": "Frequency /MHz",
     "GHz": "Frequency /GHz",
@@ -95,7 +114,7 @@ UNIT_AXIS_LABEL = {
 }
 PLOT_UNIT_CYCLE = ["MHz", "GHz", "THz", "cm-1", "\u00b5m"]   # units of the toolbar button
 UNIT_ICON_TEXT = {"cm-1": "cm\u207b\u00b9"}
-UNIT_DECIMALS = {"kHz": 2, "MHz": 4, "GHz": 6, "THz": 7, "cm-1": 5, "\u00b5m": 6}
+UNIT_DECIMALS = {"Hz": 0, "kHz": 2, "MHz": 4, "GHz": 6, "THz": 7, "cm-1": 5, "\u00b5m": 6}
 
 
 def to_mhz(values, unit):
@@ -127,22 +146,44 @@ def range_from_mhz(a, b, unit):
     lo, hi = sorted(float(v) for v in from_mhz([a, b], unit))
     return lo, hi
 
-SPECTRUM_EXT = {".txt", ".dat", ".csv", ".tsv", ".xy", ".asc", ".spe", ".prn", ".dpt"}
+SPECTRUM_EXT = {".txt", ".dat", ".csv", ".tsv", ".xy", ".asc", ".spe", ".prn", ".dpt", ".fft"}
 CATALOG_EXT = {".cat", ".mrg", ".par"}
-KINDS = ["spectrum", "amfm", "dfg", "ftir_transmission", "ftir_transmittance", "ftir_absorbance",
+KINDS = ["spectrum", "amfm", "cpmmw", "dfg", "ftir_transmission", "ftir_transmittance",
+         "ftir_absorbance",
          "catalog", "simulation"]
 SIM_MARK = "Simulated from catalog"     # header of the simulated traces
 KIND_LABEL = {
     "spectrum": "Spectrum",
     "amfm": "AM/FM spectrum",
+    "cpmmw": "CP-MMW",
     "dfg": "DFG",
     "ftir_transmission": "FT-IR transmission",
     "ftir_transmittance": "FT-IR transmittance",
     "ftir_absorbance": "FT-IR absorbance",
+    "ftir": "FT-IR",
     "catalog": "Catalog",
     "simulation": "Simulated (catalog)",
 }
-KIND_UNIT = {"dfg": "cm-1", "ftir_transmission": "cm-1", "ftir_transmittance": "cm-1", "ftir_absorbance": "cm-1"}
+KIND_UNIT = {"cpmmw": "MHz", "dfg": "cm-1", "ftir": "cm-1", "ftir_transmission": "cm-1",
+             "ftir_transmittance": "cm-1", "ftir_absorbance": "cm-1"}
+# types offered when loading / in the file settings: one FT-IR entry, its
+# quantity (transmission, transmittance, absorbance) chosen separately
+CHOICE_KINDS = ["spectrum", "amfm", "cpmmw", "dfg", "ftir", "catalog", "simulation"]
+FTIR_KINDS = ["ftir_transmission", "ftir_transmittance", "ftir_absorbance"]
+FTIR_LABEL = {"ftir_transmission": "Transmission", "ftir_transmittance": "Transmittance",
+              "ftir_absorbance": "Absorbance"}
+
+
+def choice_kind(kind):
+    """Entry of CHOICE_KINDS for a file type (the FT-IR types share one)."""
+    return "ftir" if kind in FTIR_KINDS else kind
+
+
+def ftir_kind(path):
+    """FT-IR type from the file name: absorbance, transmittance, else transmission."""
+    name = os.path.basename(path).lower()
+    return ("ftir_absorbance" if "absorbance" in name else
+            "ftir_transmittance" if "transmittance" in name else "ftir_transmission")
 
 # AM/FM (lock-in) intensities: X/Y projections of each demodulation, R the signal
 # projected on the residual phase error a: R = X cos(a) + Y sin(a), and the
@@ -162,6 +203,7 @@ DEFAULT_MARKER, DEFAULT_MARKER_SIZE, DEFAULT_MARKER_EDGE = "o", 3.0, 1.0
 KIND_QUANTITY = {
     "spectrum": ("Intensity", "arb. u."),
     "amfm": ("Intensity", None),               # unit = lock-in sensitivity unit
+    "cpmmw": ("FT intensity", "arb. u."),      # chirped-pulse spectrum (FFT of the FID)
     "dfg": ("Intensity", None),                # name and unit of the chosen Y column
     "ftir_transmission": ("Transmission", "arb. u."),
     "ftir_transmittance": ("Transmittance", None),
@@ -370,7 +412,7 @@ def is_dfg(path, max_lines=60):
 
 
 # frequency units written in column headers -> units of the program
-COLUMN_FREQ_UNIT = {"cm^-1": "cm-1", "cm-1": "cm-1", "1/cm": "cm-1", "kHz": "kHz",
+COLUMN_FREQ_UNIT = {"cm^-1": "cm-1", "cm-1": "cm-1", "1/cm": "cm-1", "Hz": "Hz", "kHz": "kHz",
                     "MHz": "MHz", "GHz": "GHz", "THz": "THz",
                     "um": "\u00b5m", "\u00b5m": "\u00b5m", "micron": "\u00b5m"}
 KNOWN_UNITS = {"V", "mV", "\u00b5V", "uV", "nV", "W", "mW", "\u00b5W", "nW", "A", "mA", "s",
@@ -606,6 +648,73 @@ def is_simulation(path, max_lines=40):
     return False
 
 
+CPMMW_EXPERIMENT = re.compile(r"^!\w*Experiment\s*$")
+
+
+def cpmmw_header(path, max_lines=80):
+    """BlackChirp FFT export (chirped-pulse millimeter-wave spectrometer):
+    "!...Experiment" first line, "!Key=Value" lines, then "frequency,intensity"
+    and two columns (MHz, FT intensity). Returns {key: value} of the header,
+    or None if the file is not one (several columns: targeted experiments)."""
+    try:
+        with open(path, "r", encoding="iso8859-15") as fh:
+            lines = [ln.rstrip("\r\n") for _i, ln in zip(range(max_lines), fh)]
+    except OSError:
+        return None
+    if not lines or not CPMMW_EXPERIMENT.match(lines[0].strip()):
+        return None
+    info = {"Experiment": lines[0].strip().lstrip("!")}
+    for ln in lines[1:]:
+        if ln.startswith("!") and "=" in ln:
+            k, v = ln[1:].split("=", 1)
+            info.setdefault(k.strip(), v.strip())
+        elif ln.startswith("#") or not ln.strip():      # PlotSpectra history, blank lines
+            continue
+        elif not ln.startswith("!"):
+            return info if ln.strip().lower().replace(" ", "") == "frequency,intensity" \
+                or (split_numbers(ln) and len(split_numbers(ln)) == 2) else None
+    return None
+
+
+def cpmmw_summary(info):
+    """One line of the experiment parameters for the file tooltip."""
+    parts = [info.get("Experiment", "").replace("Experiment", " experiment").strip()]
+    for key, fmt in (("Name", "sample {}"), ("Date", "{}"), ("Averages", "{} averages"),
+                     ("FID Length", "FID {} \u00b5s"), ("Pulse Length", "pulse {} \u00b5s"),
+                     ("Apodization", "{} window")):
+        v = info.get(key)
+        if v:
+            try:
+                num = float(v)
+                v = str(int(num)) if num.is_integer() else f"{num:g}"
+            except ValueError:
+                pass
+            parts.append(fmt.format(v))
+    return ", ".join(p for p in parts if p)
+
+
+def read_cpmmw(path):
+    """Frequencies (MHz) and FT intensities of a CP-MMW file (fast: pandas
+    after the header; also the files written back by PlotSpectra)."""
+    skip, first = 0, None
+    with open(path, "r", encoding="iso8859-15") as fh:
+        for i, ln in enumerate(fh):
+            vals = split_numbers(ln)
+            if vals and len(vals) >= 2:
+                skip, first = i, ln
+                break
+    if first is None:
+        raise ValueError("no numeric data found in file")
+    try:
+        import pandas as pd
+        df = pd.read_csv(path, sep="," if "," in first else r"\s+", header=None,
+                         skiprows=skip, usecols=[0, 1], engine="c", encoding="iso8859-15")
+        arr = df.to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001  (no pandas, odd lines: general reader)
+        arr = read_columns(path)[1][:, :2]
+    return arr[:, 0], arr[:, 1]
+
+
 def guess_kind(path):
     """Type from the extension, then from the content: a DFG column header means
     a DFG scan, more than two columns (frequency + intensity) an AM/FM lock-in
@@ -615,15 +724,17 @@ def guess_kind(path):
         return "simulation", True
     if kind != "catalog" and is_dfg(path):
         return "dfg", True
+    if kind != "catalog" and cpmmw_header(path) is not None:
+        return "cpmmw", True
     if kind != "catalog" and count_columns(path) > 2:
         # named columns: a multi-column spectrum (X and Y chosen by the user),
         # except the AM/FM lock-in files ("##" header with the lock-in settings)
         return ("amfm" if is_lockin_file(path) or not has_column_names(path)
                 else "spectrum"), True
     if os.path.splitext(path)[1].lower() == ".dpt":     # Bruker OPUS export: FT-IR, cm-1
-        name = os.path.basename(path).lower()
-        return ("ftir_absorbance" if "absorbance" in name else
-                "ftir_transmittance" if "transmittance" in name else "ftir_transmission"), True
+        return ftir_kind(path), True
+    if os.path.splitext(path)[1].lower() == ".fft":     # chirped-pulse FFT, even headerless
+        return "cpmmw", True
     return kind or "spectrum", kind is not None
 
 
@@ -819,6 +930,9 @@ class DataFile:
             freq, inten = arr[:, 0], arr[:, 1]
             self.sim_quantity = next((ln.split(":", 1)[1].strip() for ln in header
                                       if "Simulated trace:" in ln), "Simulated intensity")
+        elif self.kind == "cpmmw":       # chirped-pulse FFT (BlackChirp export)
+            freq, inten = read_cpmmw(self.path)
+            self.cp_info = cpmmw_header(self.path) or {}
         else:  # FT-IR: first two columns
             _, arr = read_columns(self.path)
             freq, inten = arr[:, 0], arr[:, 1]
@@ -1046,6 +1160,26 @@ def make_icon(name, color):
         wave(6, 58, 40, 8)
         p.setPen(QtGui.QPen(QtGui.QColor("#c0392b"), 4))
         p.drawLine(P(14, 10), P(50, 36))
+    elif name == "identify":           # a peak and a question mark
+        polyline((4, 56), (16, 54), (22, 44), (26, 14), (30, 44), (36, 54), (60, 56))
+        font = QtGui.QFont()
+        font.setBold(True)
+        font.setPixelSize(30)
+        p.setFont(font)
+        p.drawText(QtCore.QRectF(34, 0, 30, 40), qenum(Qt, "AlignmentFlag", "AlignCenter"), "?")
+    elif name == "transabs":           # T <-> A
+        font = QtGui.QFont()
+        font.setBold(True)
+        font.setPixelSize(26)
+        p.setFont(font)
+        p.drawText(QtCore.QRectF(0, 2, 30, 32), qenum(Qt, "AlignmentFlag", "AlignCenter"), "T")
+        p.drawText(QtCore.QRectF(34, 30, 30, 32), qenum(Qt, "AlignmentFlag", "AlignCenter"), "A")
+        pen.setWidth(3)
+        p.setPen(pen)
+        polyline((22, 30), (42, 30))
+        polyline((36, 25), (42, 30), (36, 35))
+        polyline((42, 38), (22, 38))
+        polyline((28, 33), (22, 38), (28, 43))
     elif name == "calfunc":            # x -> f(x)
         font = QtGui.QFont()
         font.setBold(True)
@@ -1297,8 +1431,10 @@ class LoadOptionsDialog(QtWidgets.QDialog):
             self.table.setItem(row, 0, name)
 
             kbox = QtWidgets.QComboBox()
-            kbox.addItems([KIND_LABEL[k] for k in KINDS])
-            kbox.setCurrentIndex(KINDS.index(kind))
+            kbox.addItems([KIND_LABEL[k] for k in CHOICE_KINDS])
+            kbox.setCurrentIndex(CHOICE_KINDS.index(choice_kind(kind)))
+            kbox.setToolTip("FT-IR: transmission, transmittance or absorbance from the file "
+                            "name; change it in the file settings (Files tab) or Files menu")
             self.table.setCellWidget(row, 1, kbox)
             self.kind_boxes.append(kbox)
 
@@ -1308,7 +1444,7 @@ class LoadOptionsDialog(QtWidgets.QDialog):
             self.table.setCellWidget(row, 2, ubox)
             self.unit_boxes.append(ubox)
             kbox.currentIndexChanged.connect(
-                lambda i, p=path, u=ubox: self._kind_changed(p, KINDS[i], u))
+                lambda i, p=path, u=ubox: self._kind_changed(p, CHOICE_KINDS[i], u))
         layout.addWidget(self.table)
 
         note = ("The type is detected from the extension; files with more than two columns "
@@ -1331,8 +1467,11 @@ class LoadOptionsDialog(QtWidgets.QDialog):
                 box.setCurrentText(unit)
 
     def results(self):
-        return [(path, KINDS[k.currentIndex()], u.currentText())
-                for path, k, u in zip(self.paths, self.kind_boxes, self.unit_boxes)]
+        out = []
+        for path, k, u in zip(self.paths, self.kind_boxes, self.unit_boxes):
+            kind = CHOICE_KINDS[k.currentIndex()]
+            out.append((path, ftir_kind(path) if kind == "ftir" else kind, u.currentText()))
+        return out
 
 
 class IntensitiesDialog(QtWidgets.QDialog):
@@ -1540,6 +1679,24 @@ def preview_channel(f):
     return next((c for c in f.channels_shown if c in f.channels), "X1")
 
 
+PREVIEW_BINS = 10000     # previews of long spectra: min and max of this many intervals
+
+
+def thin(x, y, bins=PREVIEW_BINS):
+    """Points for drawing a long curve in a small preview: the minimum and the
+    maximum of each of `bins` consecutive intervals (same look at that size,
+    lines and noise band included; much faster than millions of points)."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if x.size <= 2 * bins:
+        return x, y
+    edges = np.linspace(0, x.size, bins + 1).astype(np.int64)[:-1]
+    ymin = np.fmin.reduceat(y, edges)        # NaN ignored unless a whole interval is NaN
+    ymax = np.fmax.reduceat(y, edges)
+    xs = np.add.reduceat(x, edges) / np.diff(np.append(edges, x.size))
+    return np.repeat(xs, 2), np.column_stack([ymin, ymax]).ravel()
+
+
 class ManipulateDialog(QtWidgets.QDialog):
     """Base of the Manipulate dialogs: files on the left, live preview on the right.
     Subclasses add their controls, then call _finish(), and implement compute()
@@ -1607,7 +1764,8 @@ class ManipulateDialog(QtWidgets.QDialog):
             row.addWidget(browse)
             left.addLayout(row)
         else:
-            note = QtWidgets.QLabel(f"Original files: the result is saved in the "
+            note = QtWidgets.QLabel(getattr(self, "result_note", None) or
+                                    f"Original files: the result is saved in the "
                                     f"{PROCESSED_DIR} subfolder as <file name>_{self.prefix}. Files already produced by "
                                     f"PlotSpectra are edited in place (Undo restores them).")
             note.setWordWrap(True)
@@ -1705,13 +1863,13 @@ class ManipulateDialog(QtWidgets.QDialog):
             t = trace_of(f)
             c = preview_channel(f)
             if c in t.ch:
-                ax.plot(from_mhz(t.x, unit), t.ch[c], color=f.color, linewidth=0.8,
+                ax.plot(*thin(from_mhz(t.x, unit), t.ch[c]), color=f.color, linewidth=0.8,
                         alpha=0.7, label=f.label)
         for f, x, ch, _h, _p in self.results:
             c = preview_channel(f)
             c = c if c in ch else next(iter(ch))
             if c in ch:
-                ax.plot(from_mhz(x, unit), ch[c], color="black", linewidth=1.3,
+                ax.plot(*thin(from_mhz(x, unit), ch[c]), color="black", linewidth=1.3,
                         label="result" if len(self.results) == 1 else None)
         self.draw_extra(ax)
         ax.set_xlabel(UNIT_AXIS_LABEL[unit], fontsize=9)
@@ -1762,7 +1920,8 @@ class AverageDialog(ManipulateDialog):
         self.grid_label.setWordWrap(True)
         self.grid_label.setStyleSheet("color: #b9770e;")
         self.interp = QtWidgets.QCheckBox(
-            "Interpolate these files onto the frequency grid of the first file")
+            "Interpolate onto the frequency grid of the file with the most points")
+        self.interp.setChecked(True)
         self.interp.toggled.connect(lambda _v: self.update_preview())
         self.controls.addRow(self.grid_label)
         self.controls.addRow(self.interp)
@@ -1788,8 +1947,9 @@ class AverageDialog(ManipulateDialog):
         self.grid_label.setVisible(bool(bad))
         self.interp.setVisible(bool(bad))
         if bad:
+            ref = files[M.finest(traces)]
             self.grid_label.setText(
-                f"Not the same frequency spacing (or grid) as {files[0].label}: "
+                f"Not the same frequency spacing (or grid) as {ref.label} (most points): "
                 + ", ".join(files[i].label for i in bad))
             if not self.interp.isChecked():
                 raise ValueError("The files do not have the same frequency spacing. "
@@ -1814,7 +1974,7 @@ class AverageDialog(ManipulateDialog):
         if total is not None:
             lines.append(f"{H}   result: Time per Freq step (ms): {total:g}")
         if interpolated:
-            lines.append(f"{H}   interpolated onto the grid of {files[0].label}: "
+            lines.append(f"{H}   interpolated onto the grid of {files[M.finest(traces)].label}: "
                          + ", ".join(interpolated))
         header = base + lines + M.history_block([f.path for f in files])
         self.info = f"{len(files)} files, {x.size} points."
@@ -1930,6 +2090,525 @@ class FunctionCalDialog(ManipulateDialog):
         self.info = (f"X' = {text}  (x in {unit}){shift}" if not warn else
                      "The function changes the order of the points of: " + ", ".join(warn))
         return out
+
+
+DEFAULT_LOWEST_T = 0.001        # lowest transmittance after rescaling
+DEFAULT_SPIKES_PERCENT = 0.01   # lowest points ignored when choosing the scaling (spikes)
+
+
+def rescale_transmittance(t, lowest=DEFAULT_LOWEST_T, spikes=DEFAULT_SPIKES_PERCENT):
+    """Transmittance without negative values (noise near 0), 1 kept at 1:
+    T' = 1 + (T - 1) k. The reference low point is the `spikes` percentile of
+    T (isolated spikes do not set the scaling); it becomes `lowest`, and the
+    few points still below `lowest` (the spikes) are set to `lowest`.
+    Spectra whose reference point is already above `lowest` are not scaled.
+    Returns (T', k, reference low point, number of points set to `lowest`)."""
+    t = np.asarray(t, dtype=float)
+    ref = float(np.nanpercentile(t, spikes)) if spikes > 0 else float(np.nanmin(t))
+    k = (1.0 - lowest) / (1.0 - ref) if ref < lowest < 1.0 else 1.0
+    out = 1.0 + (t - 1.0) * k
+    low = out < lowest
+    out[low] = lowest
+    return out, k, ref, int(low.sum())
+
+
+def swap_name(path, src, dst, suffix):
+    """Result name: "absorbance" -> "transmittance" in the file name (any case),
+    else <name>_<suffix>; saved in the Processed folder."""
+    stem, ext = os.path.splitext(os.path.basename(path))
+    new = re.sub(src, dst, stem, flags=re.IGNORECASE)
+    if new == stem:
+        new = f"{stem}_{suffix}"
+    return os.path.join(processed_dir(path), new + (ext or ".txt"))
+
+
+class TransAbsDialog(ManipulateDialog):
+    """Transmittance -> absorbance (A = -log10 T, after removing the negative
+    transmittance values by a scaling around 1), transmittance ->
+    pseudo-absorbance (1 - T, no scaling needed) or absorbance ->
+    transmittance (T = 10^-A)."""
+
+    single_output = False
+    prefix = "absorbance"
+    T2A, T2P, A2T = "t2a", "t2p", "a2t"
+    result_note = (f"The result is saved in the {PROCESSED_DIR} subfolder, \"absorbance\" and "
+                   "\"transmittance\" swapped in the file name (else <file name>_absorbance or "
+                   "_transmittance). Undo removes it.")
+
+    def __init__(self, main):
+        super().__init__(main, "Transmittance \u21c4 absorbance")
+        self.direction = QtWidgets.QComboBox()
+        self.direction.addItem("Transmittance \u2192 absorbance", self.T2A)
+        self.direction.addItem("Transmittance \u2192 pseudo-absorbance (1 \u2212 T)", self.T2P)
+        self.direction.addItem("Absorbance \u2192 transmittance", self.A2T)
+        cur = main.current_file()
+        self.direction.setCurrentIndex(self.direction.findData(
+            self.A2T if cur is not None and cur.kind == "ftir_absorbance" else self.T2A))
+        self.percent = QtWidgets.QComboBox()
+        self.percent.addItems(["automatic", "0 \u2013 1", "%"])
+        self.percent.setToolTip("Transmittance unit; automatic: % when values above 2 are found")
+        self.low = QtWidgets.QDoubleSpinBox()
+        self.low.setDecimals(5)
+        self.low.setRange(0.00001, 0.9)
+        self.low.setSingleStep(0.001)
+        self.low.setValue(DEFAULT_LOWEST_T)
+        self.low.setKeyboardTracking(False)
+        self.low.setToolTip("Negative transmittances (noise) are removed by a scaling around 1, "
+                            "T' = 1 + (T \u2212 1) k: the lowest point becomes this value (the "
+                            "highest absorbance is \u2212log10 of it)")
+        self.spikes = QtWidgets.QDoubleSpinBox()
+        self.spikes.setDecimals(3)
+        self.spikes.setRange(0.0, 10.0)
+        self.spikes.setSingleStep(0.01)
+        self.spikes.setValue(DEFAULT_SPIKES_PERCENT)
+        self.spikes.setSuffix(" %")
+        self.spikes.setKeyboardTracking(False)
+        self.spikes.setToolTip("Isolated spikes do not set the scaling: it uses this percentile "
+                               "of T (lowest points for the absorbance, highest points for the "
+                               "pseudo-absorbance); the spikes still beyond are clipped")
+        self.low.valueChanged.connect(lambda _v: self.update_preview())
+        self.spikes.valueChanged.connect(lambda _v: self.update_preview())
+        for w in (self.direction, self.percent):
+            w.currentIndexChanged.connect(lambda _i: (self._update_widgets(),
+                                                      self.update_preview()))
+        self.controls.addRow("Conversion:", self.direction)
+        self.controls.addRow("Transmittance in:", self.percent)
+        self.controls.addRow("Lowest transmittance:", self.low)
+        self.controls.addRow("Ignore spikes:", self.spikes)
+        # pseudo-absorbance: T <= 1 in a window (default: the full range), set with a wheel
+        self.norm_range = None            # (lo, hi) in MHz, None = full spectral range
+        row = QtWidgets.QHBoxLayout()
+        self.norm_label = QtWidgets.QLabel()
+        self.norm_button = QtWidgets.QToolButton()
+        self.norm_button.setIcon(make_icon("gear", self.palette().color(
+            qenum(QtGui.QPalette, "ColorRole", "WindowText"))))
+        self.norm_button.setToolTip("Window in which the transmittance is brought to 1 or less")
+        self.norm_button.clicked.connect(self.edit_norm_range)
+        row.addWidget(self.norm_label, 1)
+        row.addWidget(self.norm_button)
+        self.norm_row_label = QtWidgets.QLabel("T \u2264 1 in:")
+        self.controls.addRow(self.norm_row_label, row)
+        self._norm_text()
+        note = QtWidgets.QLabel("A = \u2212log10(T). Negative transmittances are first removed by "
+                                "scaling around 1 (1 stays 1): the lowest point becomes the "
+                                "lowest transmittance, isolated spikes excepted. Pseudo-absorbance: "
+                                "1 \u2212 T, no scaling.")
+        note.setWordWrap(True)
+        note.setEnabled(False)
+        self.controls.addRow(note)
+        self._update_widgets()
+        self.default_file(*range_to_mhz(*main.current_xlim(), main.display_unit))
+        self._finish()
+
+    def _norm_text(self):
+        if self.norm_range is None:
+            self.norm_label.setText("full spectral range")
+        else:
+            lo, hi = range_from_mhz(*self.norm_range, self.main.display_unit)
+            self.norm_label.setText(f"{lo:.6g} \u2013 {hi:.6g} {self.main.display_unit}")
+
+    def edit_norm_range(self):
+        """Wheel: the window where the transmittance must be 1 or less."""
+        unit = self.main.display_unit
+        files = self.selected() or self.candidates
+        allx = np.concatenate([f.freq_mhz for f in files]) if files else np.array([0.0, 1.0])
+        full = range_from_mhz(float(np.nanmin(allx)), float(np.nanmax(allx)), unit)
+        cur = range_from_mhz(*self.norm_range, unit) if self.norm_range else full
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Window for T \u2264 1")
+        form = QtWidgets.QFormLayout(dlg)
+        whole = QtWidgets.QCheckBox("Full spectral range")
+        whole.setChecked(self.norm_range is None)
+        spins = []
+        for v in cur:
+            sp = make_freq_spin(unit)
+            sp.setValue(v)
+            spins.append(sp)
+        whole.toggled.connect(lambda on: [sp.setEnabled(not on) for sp in spins])
+        for sp in spins:
+            sp.setEnabled(self.norm_range is not None)
+        form.addRow(whole)
+        form.addRow(f"From ({unit}):", spins[0])
+        form.addRow(f"To ({unit}):", spins[1])
+        form.addRow(ok_cancel_buttons(dlg))
+        if not dialog_accepted(dlg):
+            return
+        if whole.isChecked() or spins[0].value() == spins[1].value():
+            self.norm_range = None
+        else:
+            self.norm_range = range_to_mhz(spins[0].value(), spins[1].value(), unit)
+        self._norm_text()
+        self.update_preview()
+
+    def _update_widgets(self):
+        mode = self.direction.currentData()
+        self.low.setEnabled(mode == self.T2A)         # -log10 only
+        self.spikes.setEnabled(mode in (self.T2A, self.T2P))
+        for w in (self.norm_label, self.norm_button, self.norm_row_label):
+            w.setEnabled(mode == self.T2P)
+        self.percent.setEnabled(mode in (self.T2A, self.T2P))
+        self.result_kind = "ftir_transmittance" if mode == self.A2T else "ftir_absorbance"
+
+    def compute(self):
+        files = self.selected()
+        if not files:
+            raise ValueError("Select at least one file.")
+        mode = self.direction.currentData()
+        t2a = mode == self.T2A
+        out, notes = [], []
+        for f in files:
+            t = trace_of(f)
+            y = np.asarray(t.ch["I"] if "I" in t.ch else next(iter(t.ch.values())), dtype=float)
+            if t2a:
+                pct = self.is_percent(y)
+                tr = y / 100.0 if pct else y
+                tr, k, ref, n_low = rescale_transmittance(tr, self.low.value(),
+                                                          self.spikes.value())
+                res = -np.log10(tr)
+                scale = (f"T' = 1 + (T \u2212 1) \u00d7 {k:.6g} (T {ref:.4g} at the "
+                         f"{self.spikes.value():g} % percentile \u2192 {self.low.value():g})"
+                         if k != 1.0 else "not scaled")
+                if n_low:
+                    scale += f", {n_low} spike point(s) set to {self.low.value():g}"
+                if k < 0.5:       # whole noisy regions, not spikes: the spectrum is squashed
+                    self.warning = True
+                    scale += (" \u26a0 strong scaling: the spectrum has large negative regions "
+                              "(noisy edges?) \u2013 cut them first (Manipulate \u2192 Cut)")
+                line = (f"Transmittance{' (%)' if pct else ''} -> absorbance, A = -log10(T'); "
+                        + scale.replace("\u2212", "-").replace("\u00d7", "x")
+                        .replace("\u2192", "->"))
+                notes.append(f"{f.label}: {scale}, A max {np.nanmax(res):.3g}")
+                path = swap_name(f.path, "transmittance", "absorbance", "absorbance")
+            elif mode == self.T2P:
+                pct = self.is_percent(y)
+                tr = y / 100.0 if pct else y
+                win = (np.ones(tr.size, dtype=bool) if self.norm_range is None else
+                       (t.x >= self.norm_range[0]) & (t.x <= self.norm_range[1]))
+                if not win.any():
+                    raise ValueError(f"{f.label}: no point in the window for T \u2264 1.")
+                sp = self.spikes.value()
+                ref = float(np.nanpercentile(tr[win], 100 - sp) if sp > 0
+                            else np.nanmax(tr[win]))
+                k = 1.0 / ref if ref > 1 else 1.0          # T' = T / max: 0 stays 0
+                tr = tr * k
+                n_clip = int(np.sum(win & (tr > 1)))
+                tr = np.where(win & (tr > 1), 1.0, tr)     # spikes inside the window
+                res = 1.0 - tr
+                where = ("the full range" if self.norm_range is None else
+                         self.norm_label.text())
+                scale = (f"T' = T / {ref:.6g} (T \u2264 1 in {where})" if k != 1.0
+                         else f"not scaled (T \u2264 1 already in {where})")
+                if n_clip:
+                    scale += f", {n_clip} spike point(s) set to 1"
+                line = (f"Transmittance{' (%)' if pct else ''} -> pseudo-absorbance, "
+                        f"pseudo-absorbance = 1 - T'; " + scale.replace("\u2264", "<=")
+                        .replace("\u2013", "-"))
+                notes.append(f"{f.label}: {scale}; 1 \u2212 T from {np.nanmin(res):.3g} to "
+                             f"{np.nanmax(res):.3g}")
+                path = swap_name(f.path, "transmittance", "pseudoabsorbance", "pseudoabsorbance")
+            else:
+                res = 10.0 ** (-y)
+                line = "Absorbance -> transmittance, T = 10^-A"
+                notes.append(f"{f.label}: T {np.nanmin(res):.3g} \u2013 {np.nanmax(res):.3g}")
+                path = swap_name(f.path, "absorbance", "transmittance", "transmittance")
+            base, history = M.header_lines(f.path)
+            stamp = f"{M.HISTORY} {line} ({M.stamp()})"
+            header = base + history + [stamp if history else
+                                       f"{stamp} on {os.path.basename(f.path)}"]
+            out.append((f, t.x, {"I": res}, header, path))
+        self.info = "\n".join(notes[:4]) + ("\n\u2026" if len(notes) > 4 else "")
+        return out
+
+    def is_percent(self, y):
+        """Transmittance in %: chosen, or automatic when the median is above 2
+        (the median, not the maximum: spikes can be large)."""
+        i = self.percent.currentIndex()
+        return i == 2 or (i == 0 and np.nanmedian(y) > 2)
+
+    def draw_preview(self):
+        """Two panels: the data (with the rescaled transmittance) and the result."""
+        fig = self.figure
+        fig.clear()
+        ax, bx = fig.subplots(2, 1, sharex=True)
+        unit = self.main.display_unit
+        mode = self.direction.currentData()
+        t2a = mode == self.T2A
+        from_t = mode in (self.T2A, self.T2P)
+        for f, x, ch, _h, _p in self.results:
+            t = trace_of(f)
+            y = np.asarray(t.ch["I"] if "I" in t.ch else next(iter(t.ch.values())), dtype=float)
+            xu = from_mhz(x, unit)
+            ax.plot(*thin(xu, y), color=f.color, linewidth=0.7, alpha=0.7, label=f.label)
+            if t2a:
+                ax.plot(*thin(xu, 10.0 ** (-ch["I"]) * (100 if self.is_percent(y) else 1)),
+                        color="black", linewidth=0.7, label="rescaled")
+            elif mode == self.T2P:
+                ax.plot(*thin(xu, (1.0 - ch["I"]) * (100 if self.is_percent(y) else 1)),
+                        color="black", linewidth=0.7, label="rescaled")
+            bx.plot(*thin(xu, ch["I"]), color="black", linewidth=0.8)   # the result
+        if mode == self.T2P and self.norm_range is not None:
+            a, b = from_mhz(np.array(self.norm_range), unit)
+            ax.axvspan(min(a, b), max(a, b), color="tab:green", alpha=0.12)
+        if from_t:
+            for v in (0, 1):
+                ax.axhline(v, color="red", linestyle="--", linewidth=0.8)
+        ax.set_ylabel("Transmittance" if from_t else "Absorbance", fontsize=9)
+        bx.set_ylabel("Pseudo-absorbance (1 \u2212 T)" if mode == self.T2P else
+                      "Absorbance" if t2a else "Transmittance", fontsize=9)
+        bx.set_xlabel(UNIT_AXIS_LABEL[unit], fontsize=9)
+        for a in (ax, bx):
+            a.tick_params(labelsize=8)
+            a.ticklabel_format(axis="x", useOffset=False, style="plain")
+        bx.xaxis.set_major_locator(FittingLocator(8))
+        if ax.get_lines() and len(ax.get_lines()) <= 8:
+            ax.legend(fontsize=7, loc="best")
+        self.canvas.draw_idle()
+
+
+def peak_on_line(xd, yd, x_lo, x_hi, upward):
+    """Index-free peak position of a plotted curve between x_lo and x_hi: the
+    highest (upward) or lowest point, refined by a parabola through it and its
+    neighbours. Returns (x, y) or None."""
+    xd = np.asarray(xd, dtype=float)
+    yd = np.asarray(yd, dtype=float)
+    sel = np.where((xd >= min(x_lo, x_hi)) & (xd <= max(x_lo, x_hi)) & np.isfinite(yd))[0]
+    if sel.size == 0:
+        return None
+    i = sel[np.argmax(yd[sel]) if upward else np.argmin(yd[sel])]
+    x, y = xd[i], yd[i]
+    if 0 < i < len(yd) - 1:
+        y0, y1, y2 = yd[i - 1], yd[i], yd[i + 1]
+        den = y0 - 2 * y1 + y2
+        if den != 0 and np.isfinite(den):
+            d = 0.5 * (y0 - y2) / den
+            if abs(d) <= 1:
+                x = x + d * (xd[i + 1] - xd[i - 1]) / 2
+                y = y1 - 0.25 * (y0 - y2) * d
+    return float(x), float(y)
+
+
+WEAK_HITRAN = 1e-3      # HITRAN lines below this fraction of the strongest: listed last
+
+
+class NumberItem(QtWidgets.QTableWidgetItem):
+    """Table cell showing formatted text but sorted by its number."""
+
+    def __init__(self, text, value):
+        super().__init__(text)
+        self.value = value
+
+    def __lt__(self, other):
+        if isinstance(other, NumberItem):
+            return self.value < other.value
+        return super().__lt__(other)
+
+
+class IdentifyPanel(QtWidgets.QWidget):
+    """Analyze > Identify peak (a tab of the left panel): the frequency of the
+    clicked peak and the lines of an online database around it (Splatalogue
+    for millimeter-wave spectra, HITRAN for FT-IR spectra). The plot stays the
+    normal one: clicks on it pick the peaks."""
+
+    DB = {"splatalogue": ("Splatalogue (MHz)", "MHz", 1.0),
+          "hitran": ("HITRAN (cm-1)", "cm-1", 0.005)}
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.peak_mhz, self.file, self._job, self._cache = None, None, None, {}
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        g = QtWidgets.QGroupBox("Peak")
+        gl = QtWidgets.QVBoxLayout(g)
+        self.peak_label = QtWidgets.QLabel("Click on a peak in the plot.")
+        self.peak_label.setWordWrap(True)
+        self.peak_label.setTextInteractionFlags(qenum(Qt, "TextInteractionFlag",
+                                                      "TextSelectableByMouse"))
+        gl.addWidget(self.peak_label)
+        lay.addWidget(g)
+        g = QtWidgets.QGroupBox("Database")
+        form = QtWidgets.QFormLayout(g)
+        self.db = QtWidgets.QComboBox()
+        for key, (label, _u, _w) in self.DB.items():
+            self.db.addItem(label, key)
+        self.db.setToolTip("Splatalogue: millimeter / submillimeter lines (CDMS, JPL, Lovas, "
+                           "SLAIM...). HITRAN: infrared lines of atmospheric molecules.")
+        self.db.currentIndexChanged.connect(self._db_changed)
+        form.addRow("Database:", self.db)
+        row = QtWidgets.QHBoxLayout()
+        self.window = QtWidgets.QDoubleSpinBox()
+        self.window.setDecimals(6)
+        self.window.setRange(1e-6, 1e6)
+        self.window.setKeyboardTracking(False)
+        self.window.setToolTip("Lines between the peak frequency \u2212 and + this value")
+        row.addWidget(self.window, 1)
+        self.win_unit = QtWidgets.QLabel()
+        row.addWidget(self.win_unit)
+        form.addRow("Window \u00b1", row)
+        row = QtWidgets.QHBoxLayout()
+        self.b_search = QtWidgets.QPushButton("Search")
+        self.b_search.clicked.connect(self.search)
+        self.b_enlarge = QtWidgets.QPushButton("Enlarge \u00d72")
+        self.b_enlarge.setToolTip("Search again with a window twice as large")
+        self.b_enlarge.clicked.connect(self.enlarge)
+        row.addWidget(self.b_search)
+        row.addWidget(self.b_enlarge)
+        form.addRow(row)
+        lay.addWidget(g)
+        g = QtWidgets.QGroupBox("Lines")
+        gl = QtWidgets.QVBoxLayout(g)
+        self.table = QtWidgets.QTableWidget(0, 0)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMinimumHeight(320)
+        self.table.setEditTriggers(qenum(QtWidgets.QAbstractItemView, "EditTrigger",
+                                         "NoEditTriggers"))
+        self.table.setSelectionBehavior(qenum(QtWidgets.QAbstractItemView,
+                                              "SelectionBehavior", "SelectRows"))
+        gl.addWidget(self.table, 1)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        gl.addWidget(self.status)
+        lay.addWidget(g, 1)
+        self.b_close = QtWidgets.QPushButton("Close")
+        self.b_close.setToolTip("Stop identifying peaks (Analyze \u203a Identify peak)")
+        self.b_close.clicked.connect(lambda: self.main.set_identify_mode(False))
+        lay.addWidget(self.b_close)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._poll)
+        self._db_changed()
+
+    def _db_changed(self):
+        _l, unit, default = self.DB[self.db.currentData()]
+        self.window.blockSignals(True)
+        self.window.setValue(default)
+        self.window.blockSignals(False)
+        self.win_unit.setText(unit)
+        if self.peak_mhz is not None:
+            self.search()
+
+    def set_peak(self, f, x_mhz):
+        """A new clicked peak: default database from the file type, then search."""
+        self.file, self.peak_mhz = f, x_mhz
+        cm = from_mhz(x_mhz, "cm-1")
+        self.peak_label.setText(
+            f"<b>{f.label}</b>: peak at <b>{x_mhz:.4f} MHz</b> = {x_mhz / 1000:.7f} GHz "
+            f"= <b>{cm:.5f} cm<sup>-1</sup></b>")
+        key = "hitran" if f.kind.startswith("ftir") else "splatalogue"
+        if self.db.currentData() != key:
+            self.db.setCurrentIndex(self.db.findData(key))     # searches
+        else:
+            self.window.setValue(self.DB[key][2])
+            self.search()
+
+    def center(self):
+        return (self.peak_mhz if self.db.currentData() == "splatalogue"
+                else from_mhz(self.peak_mhz, "cm-1"))
+
+    def enlarge(self):
+        self.window.setValue(self.window.value() * 2)
+        self.search()
+
+    def search(self):
+        if self.peak_mhz is None:
+            self.status.setText("Click on a peak in the plot first.")
+            return
+        db, c, w = self.db.currentData(), self.center(), self.window.value()
+        key = (db, round(c, 7), round(w, 9))
+        if key in self._cache:
+            self._show(db, c, w, self._cache[key])
+            return
+        func = linedb.query_splatalogue if db == "splatalogue" else linedb.query_hitran
+        job = {"key": key, "db": db, "c": c, "w": w, "result": None, "error": None,
+               "done": False}
+
+        def run():
+            try:
+                job["result"] = func(c - w, c + w)
+            except linedb.LineDBError as e:
+                job["error"] = str(e)
+            except Exception as e:  # noqa: BLE001
+                job["error"] = f"{type(e).__name__}: {e}"
+            job["done"] = True
+        self._job = job
+        self.status.setText(f"Querying {self.db.currentText().split(' (')[0]}\u2026")
+        self.b_search.setEnabled(False)
+        threading.Thread(target=run, daemon=True).start()
+        self._timer.start()
+
+    def _poll(self):
+        job = self._job
+        if job is None or not job["done"]:
+            return
+        self._timer.stop()
+        self.b_search.setEnabled(True)
+        self._job = None
+        if job["error"]:
+            self.status.setText(f"\u26a0 {job['error']}")
+            return
+        self._cache[job["key"]] = job["result"]
+        if (job["db"], job["c"], job["w"]) == (self.db.currentData(), self.center(),
+                                               self.window.value()):
+            self._show(job["db"], job["c"], job["w"], job["result"])
+
+    def _show(self, db, c, w, rows):
+        unit = self.DB[db][1]
+        t = self.table
+        t.setSortingEnabled(False)
+        t.clear()
+        if db == "splatalogue":
+            heads = ["Species", "Name", "Frequency (MHz)", "\u0394 (MHz)", "Quantum numbers",
+                     "E_low (K)", "S\u03bc\u00b2 (D\u00b2)", "log10 I (CDMS/JPL)", "Line list"]
+            data = [[r["species"], r["name"], r["freq"], r["freq"] - c, r["qn"], r["elow_K"],
+                     r["sijmu2"], r["log_int"], r["linelist"]] for r in rows]
+            fmt = [None, None, "{:.4f}", "{:+.4f}", None, "{:.3f}", "{:.4g}", "{:.4f}", None]
+        else:
+            heads = ["Molecule", "Iso.", "\u03bd (cm-1)", "\u0394 (cm-1)", "S (cm/molecule)",
+                     "E'' (cm-1)", "Upper (global)", "Lower (global)", "Upper (local)",
+                     "Lower (local)"]
+            data = [[r["molecule"], r["iso"], r["nu"], r["nu"] - c, r["S"], r["elow"],
+                     r["v_up"], r["v_low"], r["q_up"], r["q_low"]] for r in rows]
+            fmt = [None, "{:d}", "{:.6f}", "{:+.6f}", "{:.3e}", "{:.4f}", None, None, None,
+                   None]
+        weak = set()
+        if db == "hitran":     # nearest first, but very weak lines (of other molecules) last
+            smax = max((d[4] for d in data), default=0)
+            data.sort(key=lambda d: (d[4] < WEAK_HITRAN * smax, abs(d[3])))
+            weak = {i for i, d in enumerate(data) if d[4] < WEAK_HITRAN * smax}
+            order = (f"nearest first; lines weaker than {100 * WEAK_HITRAN:g} % of the "
+                     "strongest listed last, in gray")
+        else:
+            data.sort(key=lambda d: abs(d[3]))                 # nearest first
+            order = "nearest first"
+        t.setColumnCount(len(heads))
+        t.setHorizontalHeaderLabels(heads)
+        t.setRowCount(len(data))
+        for i, d in enumerate(data):
+            for j, v in enumerate(d):
+                it = QtWidgets.QTableWidgetItem()
+                if v is None:
+                    it.setText("")
+                elif fmt[j]:              # numbers: sorted as numbers, shown formatted
+                    it = NumberItem(fmt[j].format(v), float(v))
+                else:
+                    it.setText(str(v))
+                if i in weak:
+                    it.setForeground(QtGui.QBrush(QtGui.QColor("gray")))
+                t.setItem(i, j, it)
+        t.resizeColumnsToContents()
+        t.setSortingEnabled(True)
+        name = self.DB[db][0].split(" (")[0]
+        if data:
+            self.status.setText(f"{len(data)} line(s) in {name} within \u00b1{w:g} {unit} "
+                                f"({order}; click a header to sort).")
+            return
+        self.status.setText(f"No line in {name} within \u00b1{w:g} {unit}.")
+        if QtWidgets.QMessageBox.question(
+                self, "Identify peak", f"No line found in {name} within \u00b1{w:g} {unit}."
+                f"\n\nSearch within \u00b1{2 * w:g} {unit}?") == \
+                qenum(QtWidgets.QMessageBox, "StandardButton", "Yes"):
+            self.enlarge()
 
 
 class SingleFileDialog(ManipulateDialog):
@@ -2080,7 +2759,8 @@ class CalculatorDialog(ManipulateDialog):
         self.grid_label = QtWidgets.QLabel("The X points of these files do not match.")
         self.grid_label.setStyleSheet("color: #b9770e;")
         self.interp = QtWidgets.QCheckBox(
-            "Interpolate onto the X points of the first file (common range only)")
+            "Interpolate onto the X points of the file with the most points (common range)")
+        self.interp.setChecked(True)
         self.interp.toggled.connect(lambda _v: self.update_preview())
         self.controls.addRow(self.grid_label)
         self.controls.addRow(self.interp)
@@ -2142,6 +2822,12 @@ class CalculatorDialog(ManipulateDialog):
             raise ValueError("The X points of the files do not match: tick "
                              "\u201cInterpolate\u201d to continue.") from None
         self.result_yunit = unit or ARB
+        self.result_kind = None
+        if len(keys) >= 2 and all(f.kind == "ftir_transmission" for f in self.used) \
+                and any(op in expr for op in ("-", "\u2212", "/", "\u00f7")):
+            self.result_kind = "ftir_transmittance"    # difference / ratio of transmissions
+            self.result_yunit = None
+            notes.append("transmission files combined: the result is a transmittance")
         H = M.HISTORY
         plain = expr.replace("\u2212", "-")     # "−" does not exist in the files' encoding
         lines = [f"{H} Calculator: Y = {plain} ({M.stamp()})"]
@@ -2154,7 +2840,9 @@ class CalculatorDialog(ManipulateDialog):
         base, _ = M.header_lines(first.path)
         header = base + lines + M.history_block([f.path for f in self.used])
         self.warning = bool(notes)
-        self.info = "\n".join([f"Y = {expr}: {x.size} points, unit {self.result_yunit}"] + notes)
+        self.info = "\n".join([f"Y = {expr}: {x.size} points, "
+                               + (f"unit {self.result_yunit}" if self.result_yunit
+                                  else "no unit (transmittance)")] + notes)
         return [(first, x, {"I": y}, header, self.output_path(self.used, x))]
 
 
@@ -2181,7 +2869,8 @@ class CorrectBaselinePanel(BaselinePanel):
             t = M.Trace(f.label, f.freq_mhz, ch)
             key = str(i)
             self.file_of[key] = f
-            items.append({"key": key, "label": f.label, "x": t.x, "ch": t.ch, "plot": plot})
+            items.append({"key": key, "label": f.label, "x": t.x, "ch": t.ch, "plot": plot,
+                          "kind": f.kind, "unit": f.unit, "xs": from_mhz(t.x, f.unit)})
         return items
 
     def selected(self):
@@ -2189,7 +2878,21 @@ class CorrectBaselinePanel(BaselinePanel):
 
     @staticmethod
     def describe(s):
-        if s["straight"]:
+        if s.get("method") == "slices":
+            u = f" {s.get('unit')}" if s.get("unit") else ""
+            src = s.get("profile2", "slices")
+            text = (f"slices, profile #1 {s['width1']:g}{u}"
+                    + (f", profile #2 {s['width2']:g}{u} from the "
+                       + B_PROFILE2[src]
+                       + (f" shifted by {s.get('env_shift', 0):g} x noise"
+                          if src in ("min", "max") else "") if s["width2"] else "")
+                    + ", result " + (s.get("custom", "") if s["mode"] == "custom" else
+                                     B_RESULT_MODES[s["mode"]].replace(chr(0x2212), "-"))
+                    + f", lines {s['lines']}, first guess percentile {s['percentile']:g}, "
+                    f"rejection {s['k']:g} x noise, profile #1 widened +/- {s.get('widen', 0):g} x line width"
+                    + (f", peak-finder lines masked +/- {s['fwhm_n']:g} FWHM"
+                       if s["mask_lines"] else ""))
+        elif s["straight"]:
             text = "straight line (first-last point)"
         else:
             text = (f"Savitzky-Golay window {s['window']}, poly {s['poly']}, "
@@ -2295,6 +2998,8 @@ class CalibrateRefPanel(CalibratePanel):
     def __init__(self, main):
         super().__init__(main)
         self.main, self.results, self._hide, self.file = main, [], [], None
+        self.gear_icon = make_icon("gear", self.palette().color(
+            qenum(QtGui.QPalette, "ColorRole", "WindowText")))
 
     def spectrum(self):
         f = self.main.current_file()
@@ -2317,10 +3022,11 @@ class CalibrateRefPanel(CalibratePanel):
         if fit is None or self.file is None:
             return False
         slope, intercept = fit["slope"], fit["intercept"]
-        refs = [os.path.basename(p) for p in self.checked_paths()]
+        refs = [f"{label}" + (f" lines > {pct:g} % of the strongest" if pct is not None else "")
+                + f" ({', '.join(used)})" for label, _f, _i, used, pct in self.references()[0]]
         info = [f"Calibration with references: f_cal = f (1 - slope) - intercept, "
                 f"slope = {slope:.9e}, intercept = {intercept:.9e} cm-1",
-                f"  references: {', '.join(refs)}",
+                f"  references: {'; '.join(refs)}",
                 f"  peaks: SNR >= {self.snr.value():g}, window {self.window.value()}, "
                 f"refined: {self.refine.isChecked()}, intensity {self.int_low.text()} - "
                 f"{self.int_high.text()}, {self.f_low.text()} - {self.f_high.text()} cm-1",
@@ -2515,7 +3221,7 @@ class SaveFigureDialog(QtWidgets.QDialog):
 
 def make_freq_spin(unit):
     s = QtWidgets.QDoubleSpinBox()
-    s.setRange(-1e12, 1e12)
+    s.setRange(-1e16, 1e16)          # up to 10 PHz expressed in Hz
     s.setDecimals(UNIT_DECIMALS[unit])
     s.setKeyboardTracking(False)
     s.setMinimumWidth(130)
@@ -2671,17 +3377,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_redo = act("Redo", self.redo, std("Redo"), tip="Redo the last undone manipulation")
         self.act_base = act("&Baseline correction\u2026",
                             lambda: self.open_tool(self.base_panel), icon="baseline",
-                            tip="Savitzky-Golay baseline with outlier removal, file by file")
+                            tip="Baseline correction")
         self.act_dupl = act("Clean &duplicates\u2026",
                             lambda: self.open_tool(self.dup_panel), icon="duplicates",
                             tip="Keep or average the spectra that overlap, region by region")
-        self.act_cal_func = act("Using a &function\u2026", lambda: self.manipulate(FunctionCalDialog),
+        self.act_cal_func = act("Calibrate using a &function\u2026", lambda: self.manipulate(FunctionCalDialog),
                                 icon="calfunc",
                                 tip="Calibrate the frequencies: add a constant or X' = f(x)")
-        self.act_cal_ref = act("Using &reference(s)\u2026", lambda: self.open_tool(self.cal_panel),
+        self.act_cal_ref = act("Calibrate using &reference(s)\u2026", lambda: self.open_tool(self.cal_panel),
                                icon="calref",
                                tip="Calibrate the frequencies with reference lines (peak finder, "
                                    "fit)")
+        self.act_identify = act("&Identify peak\u2026", lambda on: self.set_identify_mode(on),
+                                QtGui.QKeySequence("Ctrl+Shift+I"), icon="identify",
+                                tip="Click on a peak: its frequency and the lines of "
+                                    "Splatalogue (mm-wave) or HITRAN (FT-IR) around it")
+        self.act_identify.setCheckable(True)
+        self.act_trans_abs = act("&Transmittance \u21c4 absorbance\u2026",
+                                 lambda: self.manipulate(TransAbsDialog), icon="transabs",
+                                 tip="Convert transmittance into absorbance (negative values "
+                                     "removed first) or absorbance into transmittance")
         self.act_sim = act("Si&mulate catalog spectrum\u2026", lambda: self.open_tool(self.sim_panel),
                            icon="simulate",
                            tip="Spectrum simulated from a catalog (Gaussian / Doppler profiles)")
@@ -2701,6 +3416,19 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction(self.act_load)
         m.addAction(self.act_intensities)
         m.addAction(self.act_convert)
+        self.ftir_menu = m.addMenu("FT-IR &type")
+        self.ftir_menu.setToolTipsVisible(True)
+        group = QtGui.QActionGroup(self) if hasattr(QtGui, "QActionGroup") \
+            else QtWidgets.QActionGroup(self)
+        self.ftir_actions = {}
+        for k in FTIR_KINDS:
+            a = QAction(FTIR_LABEL[k], self)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _c=False, k=k: self.set_ftir_kind(k))
+            group.addAction(a)
+            self.ftir_menu.addAction(a)
+            self.ftir_actions[k] = a
+        self.ftir_menu.setEnabled(False)
         m.addAction(self.act_save_file)
         m.addSeparator()
         m.addAction(self.act_load_project)
@@ -2749,11 +3477,15 @@ class MainWindow(QtWidgets.QMainWindow):
             m.addAction(a)
         m.addSeparator()
         m.addAction(self.act_sim)
-        self._update_undo_actions()
-
-        m = mb.addMenu("&Calibrate")
+        m.addSeparator()
         m.addAction(self.act_cal_func)
         m.addAction(self.act_cal_ref)
+        m.addSeparator()
+        m.addAction(self.act_trans_abs)
+        self._update_undo_actions()
+
+        m = mb.addMenu("&Analyze")
+        m.addAction(self.act_identify)
 
     def _build_toolbar(self):
         tb = self.addToolBar("Main")
@@ -2785,6 +3517,9 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self._gray_separator())
         tb.addAction(self.act_cal_func)
         tb.addAction(self.act_cal_ref)
+        tb.addAction(self.act_trans_abs)
+        tb.addWidget(self._gray_separator())
+        tb.addAction(self.act_identify)
 
     @staticmethod
     def _gray_separator():
@@ -2897,9 +3632,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_label.editingFinished.connect(self._on_sel_label)
         f.addRow("Label:", self.sel_label)
         self.sel_kind = QtWidgets.QComboBox()
-        self.sel_kind.addItems([KIND_LABEL[k] for k in KINDS])
+        self.sel_kind.addItems([KIND_LABEL[k] for k in CHOICE_KINDS])
         self.sel_kind.currentIndexChanged.connect(self._on_sel_kind)
         f.addRow("Type:", self.sel_kind)
+        self.sel_ftir = QtWidgets.QComboBox()
+        for k in FTIR_KINDS:
+            self.sel_ftir.addItem(FTIR_LABEL[k], k)
+        self.sel_ftir.setToolTip("Quantity of the FT-IR spectrum (also in the Files menu)")
+        self.sel_ftir.currentIndexChanged.connect(
+            lambda i: self.set_ftir_kind(self.sel_ftir.itemData(i)))
+        self.sel_ftir_label = QtWidgets.QLabel("FT-IR type:")
+        f.addRow(self.sel_ftir_label, self.sel_ftir)
         self.sel_unit = QtWidgets.QComboBox()
         self.sel_unit.addItems(UNITS)
         self.sel_unit.currentTextChanged.connect(self._on_sel_unit)
@@ -2995,6 +3738,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f = QtWidgets.QFormLayout(g)
         self.unit_box = QtWidgets.QComboBox()
         self.unit_box.addItems(UNITS)
+        self.unit_box.setCurrentText(self.display_unit)
         self.unit_box.currentTextChanged.connect(self._on_display_unit)
         f.addRow("Display unit:", self.unit_box)
         self.ylabel_edit = QtWidgets.QLineEdit(self.ylabel)
@@ -3082,6 +3826,11 @@ class MainWindow(QtWidgets.QMainWindow):
         add_tab("Calibrate").addWidget(self.cal_panel)
         self.tool_tabs = {2: self.dup_panel, 3: self.base_panel, 4: self.sim_panel,
                           5: self.cal_panel}
+        self.identify_panel = IdentifyPanel(self)      # not a tool: the plot stays the normal one
+        add_tab("Identify").addWidget(self.identify_panel)
+        self.identify_tab = self.left_tabs.count() - 1
+        self.left_tabs.setTabToolTip(self.identify_tab, "Identify peaks (Splatalogue, HITRAN)")
+        self.left_tabs.setTabVisible(self.identify_tab, False)
         self.left_tabs.setTabToolTip(5, "Frequency calibration with reference lines")
         self.left_tabs.setTabToolTip(4, "Simulate a spectrum from a catalog")
         for i in self.tool_tabs:          # tool tabs appear only while the tool is used
@@ -3104,7 +3853,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rv.setContentsMargins(0, 0, 0, 0)
         self.figure = Figure()
         self.canvas = FigureCanvas(self.figure)
-        self.nav = PlotNavigationToolbar(self.canvas, right)
+        self.nav = PlotNavigationToolbar(self.canvas, right, home=self.home_view)
         self.canvas.mpl_connect("button_press_event", self._on_mouse_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
         self.canvas.mpl_connect("button_release_event", self._on_mouse_release)
@@ -3135,18 +3884,22 @@ class MainWindow(QtWidgets.QMainWindow):
     def _remember_dir(self, path):
         self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
 
-    def _next_color(self):
-        used = {f.color for f in self.files}
+    def _next_color(self, pending=()):
+        """First color not used by the loaded files nor by `pending` (files
+        created but not added yet)."""
+        used = {f.color for f in list(self.files) + list(pending)}
         for c in COLORS:
             if c not in used:
                 return c
-        return COLORS[len(self.files) % len(COLORS)]
+        return COLORS[(len(self.files) + len(pending)) % len(COLORS)]
 
     @staticmethod
     def _item_tooltip(f):
         tip = f"{KIND_LABEL[f.kind]} ({f.unit})"
         if f.kind == "amfm":
             tip += ": " + (", ".join(f.channels_shown) or "no intensity selected")
+        if f.kind == "cpmmw" and getattr(f, "cp_info", None):
+            tip += ": " + cpmmw_summary(f.cp_info)
         return f"{tip}\n{f.path}"
 
     def current_file(self):
@@ -3319,7 +4072,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_group.setEnabled(f is not None)
         name = "" if f is None else f.label if len(f.label) <= 40 else f.label[:37] + "\u2026"
         self.sel_group.setTitle(f"Selected file: {name}" if name else "Selected file")
-        widgets = (self.sel_label, self.sel_kind, self.sel_unit, self.sel_yunit,
+        widgets = (self.sel_label, self.sel_kind, self.sel_ftir, self.sel_unit, self.sel_yunit,
                    self.sel_scale, self.sel_offset)
         for w in widgets:
             w.blockSignals(True)
@@ -3341,7 +4094,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sel_name.setText(os.path.basename(f.path).replace("_", "_\u200b"))
             self.sel_name.setToolTip(f.path)
             self.sel_label.setText(f.label)
-            self.sel_kind.setCurrentIndex(KINDS.index(f.kind))
+            self.sel_kind.setCurrentIndex(CHOICE_KINDS.index(choice_kind(f.kind)))
+            self.sel_ftir.setCurrentIndex(max(0, self.sel_ftir.findData(f.kind)))
             self.sel_unit.setCurrentText(f.unit)
             self.sel_unit.setEnabled(not f.xraw)
             self.sel_unit.setToolTip("The X column is not a frequency: plotted as it is"
@@ -3361,12 +4115,16 @@ class MainWindow(QtWidgets.QMainWindow):
                     box.addItem(f"{name} ({unit})" if unit else name, key)
                 box.setCurrentIndex(box.findData(current))
             box.blockSignals(False)
+        if f is not None:
             self.sel_scale.setValue(f.scale)
             self.sel_offset.setValue(f.offset)
             self.sel_color.setStyleSheet(f"background-color: {f.color};")
             self.sel_color.setText(f.color)
+        else:
+            self.sel_color.setText("")
         for w in widgets:
             w.blockSignals(False)
+        self._update_ftir_widgets(f)
 
     def _set_sel_attr(self, attr, value):
         f = self.current_file()
@@ -3381,19 +4139,44 @@ class MainWindow(QtWidgets.QMainWindow):
             self._refresh_list(select=self.current_file())
             self.schedule_redraw()
 
+    def _update_ftir_widgets(self, f=False):
+        if not hasattr(self, "ftir_menu"):      # called before the menus exist
+            return
+        f = self.current_file() if f is False else f
+        ftir = f is not None and f.kind in FTIR_KINDS
+        self.sel_ftir.setVisible(ftir)
+        self.sel_ftir_label.setVisible(ftir)
+        self.ftir_menu.setEnabled(ftir)
+        for k, a in self.ftir_actions.items():
+            a.setChecked(ftir and f.kind == k)
+
+    def set_ftir_kind(self, kind):
+        """Transmission / transmittance / absorbance of the selected FT-IR file
+        (same data, other quantity and axis label)."""
+        f = self.current_file()
+        if f is None or f.kind not in FTIR_KINDS or kind not in FTIR_KINDS:
+            self._update_ftir_widgets()
+            return
+        if f.kind != kind:
+            f.kind = kind
+            self._refresh_list(select=f)
+            self.schedule_redraw()
+        self._update_ftir_widgets()
+
     def _on_sel_kind(self, idx):
         f = self.current_file()
-        if f is None or KINDS[idx] == f.kind:
+        new = CHOICE_KINDS[idx]
+        if f is None or new == choice_kind(f.kind):
             return
         old, old_unit = f.kind, f.unit
-        f.kind = KINDS[idx]
+        f.kind = ftir_kind(f.path) if new == "ftir" else new
         f.unit = default_unit(f.path, f.kind)
         try:
             f.load()
         except Exception as e:  # noqa: BLE001
             f.kind, f.unit = old, old_unit
             QtWidgets.QMessageBox.warning(self, "Read error",
-                                          f"Cannot read {f.path} as {KINDS[idx]}:\n{e}")
+                                          f"Cannot read {f.path} as {KIND_LABEL[new]}:\n{e}")
         self._refresh_list(select=self.current_file())
         self.schedule_redraw()
 
@@ -3655,20 +4438,28 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         # undo record: file contents before / after, files added, files hidden
         record = {"name": dlg.windowTitle(), "disk": {}, "added": [], "hidden": []}
-        for *_r, path in results:
-            record["disk"][path] = [read_bytes(path), None]
+
+        def save():          # worker thread: no Qt here
+            for *_r, path in results:
+                record["disk"][path] = [read_bytes(path), None]
+            for f, x, ch, header, path in results:
+                names = [n for n in ("X1", "Y1", "X2", "Y2") if n in ch] \
+                    if f.kind == "amfm" and "X1" in ch else ["I"]
+                try:
+                    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+                    M.write_table(path, header, from_mhz(x, f.unit), ch, names)
+                except OSError as e:
+                    raise OSError(f"Cannot save {path}:\n{e}") from None
+                record["disk"][path][1] = read_bytes(path)
+        n_points = sum(len(r[1]) for r in results)
+        try:
+            self.run_busy(f"Saving {len(results)} file(s), {n_points:,} points\u2026", save)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, "Manipulate", str(e))
+            return
         new, edited = [], []
         sources_of = getattr(dlg, "result_sources", None)
         for i, (f, x, ch, header, path) in enumerate(results):
-            names = [n for n in ("X1", "Y1", "X2", "Y2") if n in ch] \
-                if f.kind == "amfm" and "X1" in ch else ["I"]
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-                M.write_table(path, header, from_mhz(x, f.unit), ch, names)
-            except OSError as e:
-                QtWidgets.QMessageBox.critical(self, "Manipulate", f"Cannot save {path}:\n{e}")
-                return
-            record["disk"][path][1] = read_bytes(path)
             srcs = (sources_of[i] if sources_of else
                     list(dlg.selected()) if dlg.single_output else [f])
             (edited if path == f.path else new).append((f, path, "X1" in ch, srcs))
@@ -3679,10 +4470,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for f, _path, _cols, _srcs in edited:   # edited in place: reload, keep its display settings
             if result_yunit:
                 f.yunit = result_yunit
-            try:
-                f.load()
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{os.path.basename(f.path)}: {e}")
+        errors += [e for _f, e in self.run_busy("Reloading the edited file(s)\u2026", self._load_all,
+                                                [r[0] for r in edited]) if e]
         self.push_undo(record)
         if not dlg.load_check.isChecked():
             self._refresh_list(select=self.current_file())
@@ -3690,27 +4479,28 @@ class MainWindow(QtWidgets.QMainWindow):
             if errors:
                 QtWidgets.QMessageBox.warning(self, "Manipulate", "\n".join(errors))
             return
+        made = []
         for f, path, amfm_columns, srcs in new:
             if getattr(dlg, "result_kind", None):
                 kind, yunit = dlg.result_kind, None
             elif f.kind == "amfm" and amfm_columns:
                 kind, yunit = "amfm", f.yunit
-            elif f.kind.startswith("ftir"):
+            elif f.kind.startswith("ftir") or f.kind == "cpmmw":
                 kind, yunit = f.kind, f.yunit
             else:                 # spectra, DFG and calculator results: two columns
                 kind = "spectrum"
                 u = main_series(f)[1]
                 yunit = f.yunit or (u if u != ARB else None)
-            g = DataFile(path, kind, f.unit, color=self._next_color(),
+            g = DataFile(path, kind, f.unit, color=self._next_color(made),
                          yunit=result_yunit or yunit,
                          channels_shown=f.channels_shown if kind == "amfm" else None,
                          angles=f.angles if kind == "amfm" else None)
-            try:
-                g.load()
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{os.path.basename(path)}: {e}")
-                continue
             g.sources = [h for h in srcs if h is not g]
+            made.append(g)
+        for g, err in self.run_busy("Loading the result(s)\u2026", self._load_all, made):
+            if err:
+                errors.append(err)
+                continue
             self.files.append(g)
             record["added"].append(g)
         for f in dlg.selected():
@@ -3722,6 +4512,58 @@ class MainWindow(QtWidgets.QMainWindow):
         self.redraw()
         if errors:
             QtWidgets.QMessageBox.warning(self, "Manipulate", "\n".join(errors))
+
+    def run_busy(self, text, func, *args):
+        """Run func(*args) in a worker thread so that the window keeps answering
+        (no "not responding" from the system); a "please wait" window appears
+        when it takes longer than 0.3 s. Returns its result or raises its error.
+        func must not touch Qt widgets."""
+        box = {"done": False, "result": None, "error": None}
+
+        def work():
+            try:
+                box["result"] = func(*args)
+            except BaseException as e:  # noqa: BLE001  (re-raised below)
+                box["error"] = e
+            finally:
+                box["done"] = True
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(0.3)
+        if not box["done"]:
+            wait = QtWidgets.QProgressDialog(self)
+            wait.setWindowTitle(APP_NAME)
+            wait.setLabelText(text)
+            wait.setRange(0, 0)                      # busy indicator
+            wait.setCancelButton(None)
+            wait.setMinimumDuration(0)
+            wait.setWindowModality(qenum(Qt, "WindowModality", "WindowModal"))
+            wait.show()
+            QtWidgets.QApplication.setOverrideCursor(
+                QtGui.QCursor(qenum(Qt, "CursorShape", "WaitCursor")))
+            try:
+                while not box["done"]:
+                    QtWidgets.QApplication.processEvents()
+                    th.join(0.03)
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+                wait.close()
+                wait.deleteLater()
+        if box["error"] is not None:
+            raise box["error"]
+        return box["result"]
+
+    @staticmethod
+    def _load_all(files):
+        """Load DataFiles (worker thread): [(file, error message or None)]."""
+        out = []
+        for f in files:
+            try:
+                f.load()
+                out.append((f, None))
+            except Exception as e:  # noqa: BLE001
+                out.append((f, f"{os.path.basename(f.path)}: {e}"))
+        return out
 
     # ------------------------------------------------------------- undo / redo
     def push_undo(self, record):
@@ -3884,6 +4726,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.xrange_mhz = None
         self.redraw()
 
+    def home_view(self):
+        """Home button: the full spectral range (of the tool tab, when one is open)."""
+        if self.tool is not None:
+            try:
+                self.tool.draw(rescale=True)
+            except TypeError:                   # panels that always draw everything
+                self.tool.draw()
+            self.canvas.draw_idle()
+            return
+        self.rescale()
+
     def rescale_vertical(self):
         """Fit each plot vertically to the data inside the displayed frequency range."""
         if not self._axes:
@@ -3935,7 +4788,92 @@ class MainWindow(QtWidgets.QMainWindow):
             self.canvas.unsetCursor()
             self.statusBar().clearMessage()
 
+    def set_identify_mode(self, on):
+        """Analyze > Identify peak: clicks on the plot pick a peak."""
+        self.identify_mode = bool(on)
+        if self.act_identify.isChecked() != self.identify_mode:
+            self.act_identify.blockSignals(True)
+            self.act_identify.setChecked(self.identify_mode)
+            self.act_identify.blockSignals(False)
+        if on:
+            if self.shift_mode:
+                self.act_shift.trigger()          # one click mode at a time
+            if self.nav.mode:                     # leave zoom / pan
+                (self.nav.zoom if "zoom" in str(self.nav.mode) else self.nav.pan)()
+            self.left_tabs.setTabVisible(self.identify_tab, True)
+            self.left_tabs.setCurrentIndex(self.identify_tab)    # back to the normal plot
+            self.canvas.setCursor(QtGui.QCursor(qenum(Qt, "CursorShape", "CrossCursor")))
+            self.statusBar().showMessage("Identify peak: click on a peak in the plot.", 8000)
+        else:
+            self.canvas.unsetCursor()
+            self._clear_peak_marker()
+            if self.left_tabs.currentIndex() == self.identify_tab:
+                self.left_tabs.setCurrentIndex(0)
+            self.left_tabs.setTabVisible(self.identify_tab, False)
+            self.canvas.draw_idle()
+
+    def _clear_peak_marker(self):
+        for a in getattr(self, "_peak_marker", []):
+            try:
+                a.remove()
+            except (ValueError, NotImplementedError, AttributeError):
+                pass
+        self._peak_marker = []
+
+    def pick_peak(self, event):
+        """The peak nearest to the click: on each spectrum curve of the clicked
+        axes, the highest (or lowest, for a dip) point within +/- 8 pixels;
+        the curve nearest to the click wins."""
+        ax = event.inaxes
+        if ax is None:
+            return None
+        inv = ax.transData.inverted()
+        x_lo, x_hi = (inv.transform((event.x - 8, event.y))[0],
+                      inv.transform((event.x + 8, event.y))[0])
+        w_lo, w_hi = (inv.transform((event.x - 60, event.y))[0],
+                      inv.transform((event.x + 60, event.y))[0])
+        best = None
+        for artist, f in self._artist_files.items():
+            if artist.axes is not ax or f.kind == "catalog" or not hasattr(artist, "get_xdata"):
+                continue
+            xd, yd = np.asarray(artist.get_xdata(), float), np.asarray(artist.get_ydata(), float)
+            around = (xd >= min(w_lo, w_hi)) & (xd <= max(w_lo, w_hi))
+            if not around.any():
+                continue
+            upward = event.ydata >= np.nanmedian(yd[around])   # peak or dip
+            pk = peak_on_line(xd, yd, x_lo, x_hi, upward)
+            if pk is None:
+                continue
+            dist = abs(ax.transData.transform(pk)[1] - event.y)
+            if best is None or dist < best[0]:
+                best = (dist, f, pk, ax)
+        return best
+
+    def _identify_click(self, event):
+        best = self.pick_peak(event)
+        if best is None:
+            self.statusBar().showMessage("No spectrum point near the click.", 5000)
+            return
+        _d, f, (x, y), ax = best
+        if f.xraw:
+            self.statusBar().showMessage("The X axis of this file is not a frequency.", 5000)
+            return
+        self._clear_peak_marker()
+        self._peak_marker = [ax.axvline(x, color="red", linewidth=0.8, linestyle="--"),
+                             ax.plot([x], [y], "v" if y >= event.ydata else "^",
+                                     color="red", markersize=8)[0]]
+        self.canvas.draw_idle()
+        x_mhz = float(to_mhz(np.array([x]), self.display_unit)[0])
+        if f in self.files:
+            self._select_file(f)
+        self.identify_panel.set_peak(f, x_mhz)
+        self.left_tabs.setCurrentIndex(self.identify_tab)
+
     def _on_mouse_press(self, event):
+        if getattr(self, "identify_mode", False) and event.button == 1 and not self.nav.mode \
+                and self.tool is None:
+            self._identify_click(event)
+            return
         if self.tool is not None or not self.shift_mode or event.button != 1 or self.nav.mode:
             return
         for artist, f in reversed(list(self._artist_files.items())):   # topmost first
@@ -4382,12 +5320,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         errors = []
         first_new = len(self.files)
+        todo = []
         for path, kind, unit in dlg.results():
-            f = DataFile(path, kind, unit, color=self._next_color())
-            try:
-                f.load()
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{os.path.basename(path)}: {e}")
+            todo.append(DataFile(path, kind, unit, color=self._next_color(todo)))
+        for f, err in self.run_busy(f"Reading {len(todo)} file(s)\u2026", self._load_all, todo):
+            if err:
+                errors.append(err)
                 continue
             self.files.append(f)
         self._refresh_list(select=first_new)
@@ -4598,11 +5536,39 @@ class MainWindow(QtWidgets.QMainWindow):
 """ MAIN """
 
 
+def install_error_handler():
+    """Errors in the window (a bug in a button, a file that cannot be
+    handled...) are shown in a message instead of closing the program (PyQt
+    aborts on errors it is not told how to handle); the full report is also
+    written in the terminal."""
+    import traceback
+    busy = [False]
+
+    def handler(etype, value, tb):
+        text = "".join(traceback.format_exception(etype, value, tb))
+        sys.stderr.write(text)
+        if busy[0] or QtWidgets.QApplication.instance() is None:
+            return
+        busy[0] = True
+        try:
+            box = QtWidgets.QMessageBox(qenum(QtWidgets.QMessageBox, "Icon", "Critical"),
+                                        APP_NAME,
+                                        f"An error occurred: {etype.__name__}: {value}\n\n"
+                                        "PlotSpectra keeps running; the last action may not "
+                                        "be complete. Please report the details below.")
+            box.setDetailedText(text)
+            box.exec()
+        finally:
+            busy[0] = False
+    sys.excepthook = handler
+
+
 def main():
     if QtCore.qVersion().startswith("5"):
         QtWidgets.QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
         QtWidgets.QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QtWidgets.QApplication(sys.argv)
+    install_error_handler()
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_NAME)
     win = MainWindow()

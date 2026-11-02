@@ -21,7 +21,7 @@ You can also give files or a saved project on the command line:
 Without installing, from a copy of this folder:
 
 ```bash
-pip install numpy "matplotlib>=3.6" scipy pandas PyQt6
+pip install numpy "matplotlib>=3.6" scipy pandas pyarrow PyQt6
 python plotSpectraGUI.py
 ```
 
@@ -35,19 +35,30 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
 
 ## What it does
 
-- **Files**: spectra (MHz, GHz, THz, cm⁻¹, µm), AM/FM lock-in scans (X, Y, R),
-  DFG scans, FT-IR transmission/transmittance/absorbance (including Bruker
-  `.dpt` exports), multi-column tables (X and Y columns chosen in the GUI),
-  line catalogs (`.cat`, `.mrg`, HITRAN `.par`).
+- **Files**: spectra (Hz to THz, cm⁻¹, µm), AM/FM lock-in scans (X, Y, R),
+  CP-MMW chirped-pulse spectra (BlackChirp `.fft` exports), DFG scans, FT-IR
+  spectra (transmission, transmittance or absorbance, including Bruker `.dpt`
+  exports), multi-column tables (X and Y columns chosen in the GUI), line
+  catalogs (`.cat`, `.mrg`, HITRAN `.par`).
 - **Display**: overlap or stack, stack per file type, normalization, units,
   zoom on a range; figures saved as PNG/PDF; projects saved as JSON.
-- **Manipulate**: average, concatenate, cut, straight line, calculator,
-  duplicate cleaning, baseline correction, simulation of a catalog spectrum.
-  Every action can be undone; results are written in a `Processed` subfolder
-  next to the original files.
-- **Calibrate**: shift or transform the frequency axis with a function, or
-  calibrate it against reference lines (peak finder, matching, linear fit with
-  outlier rejection).
+- **Manipulate**: average, concatenate, cut, straight line, calculator
+  (files on different grids are interpolated onto the one with the most
+  points), duplicate cleaning, baseline correction, simulation of a catalog
+  spectrum, frequency calibration (with a function, or against reference lines:
+  peak finder, matching, linear fit with outlier rejection), transmittance to
+  absorbance (−log10, negative values removed first by a scaling around 1),
+  to pseudo-absorbance (1 − T) and back. Every action can be undone; results
+  are written in a `Processed` subfolder next to the original files.
+- **Baseline correction**: Savitzky-Golay (submm spectra) or, for large
+  spectra such as FT-IR, robust slices in the spectrum unit: profile #1 follows
+  the baseline and the fringes with the lines left out, an optional profile #2
+  (smoothed slices, or local minima / maxima) keeps the contour of unresolved
+  bands; result original − #1, original − #1 + 1, original − #1 + #2 or any
+  formula of them.
+- **Analyze**: identify a peak by clicking on it: its frequency and the lines
+  around it from Splatalogue (millimeter-wave spectra) or HITRAN (FT-IR), queried
+  online (an internet connection is needed; no account).
 
 ## Calibration references
 

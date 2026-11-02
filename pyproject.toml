@@ -13,6 +13,7 @@ dependencies = [
     "matplotlib>=3.6",
     "scipy",
     "pandas",
+    "pyarrow",
     "PyQt6",
 ]
 
@@ -23,7 +24,7 @@ plotspectra = "plotSpectraGUI:main"
 py-modules = [
     "plotSpectraGUI", "dependencies", "functionsPlots", "manipulations",
     "duplicates", "duplicatesPanel", "baseline", "baselinePanel",
-    "catconv", "simulatePanel", "calibration", "calibratePanel",
+    "catconv", "simulatePanel", "calibration", "calibratePanel", "linedb",
 ]
 
 [tool.setuptools.data-files]

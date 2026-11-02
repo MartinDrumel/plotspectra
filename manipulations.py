@@ -61,10 +61,18 @@ def common_channels(traces):
 
 
 # ---------------------------------------------------------------- average
+def finest(traces):
+    """Index of the trace with the smallest point spacing (the most points per
+    unit of frequency): the others are interpolated onto its grid."""
+    steps = [t.step if t.x.size > 1 and t.step > 0 else np.inf for t in traces]
+    return int(np.argmin(steps))
+
+
 def grid_problems(traces, tol=0.01):
-    """Indices of the traces that are not on the frequency grid of the first one
-    (different spacing, irregular spacing, or points shifted by a fraction of a step)."""
-    ref = traces[0]
+    """Indices of the traces that are not on the frequency grid of the finest
+    one (different spacing, irregular spacing, or points shifted by a fraction
+    of a step)."""
+    ref = traces[finest(traces)]
     step = ref.step
     if step <= 0:
         raise ValueError(f"{ref.name}: not enough points.")
@@ -80,7 +88,7 @@ def grid_problems(traces, tol=0.01):
 
 
 def average(traces, weights, interpolate=False):
-    """Weighted average of traces on the grid of the first one.
+    """Weighted average of traces on the grid of the finest one (smallest step).
 
     At each frequency, only the traces covering it contribute, so traces may
     cover different ranges. Traces off the grid are interpolated onto it (within
@@ -93,7 +101,7 @@ def average(traces, weights, interpolate=False):
     if np.any(w < 0) or not np.any(w > 0):
         raise ValueError("Weights must be positive.")
     names = common_channels(traces)
-    ref = traces[0]
+    ref = traces[finest(traces)]
     step, x0 = ref.step, ref.x[0]
     bad = set(grid_problems(traces))
     if bad and not interpolate:
@@ -284,11 +292,24 @@ def result_name(action, lo, hi, paths, ext=".txt"):
 
 
 # ---------------------------------------------------------------- headers / files
+HEADER_SCAN_LINES = 2000     # stop looking for comments after this many data lines in a row
+
+
 def header_lines(path):
-    """Comment lines (# or !) of a file, split into (instrument header, PlotSpectra history)."""
+    """Comment lines (# or !) of a file, split into (instrument header, PlotSpectra history).
+    Comments are read until HEADER_SCAN_LINES data lines in a row: large files
+    are not read entirely (their header is at the top)."""
+    comments, run = [], 0
     with open(path, "r", encoding="iso8859-15") as fh:
-        lines = fh.read().splitlines()
-    comments = [ln for ln in lines if ln.lstrip().startswith(("#", "!"))]
+        for line in fh:
+            line = line.rstrip("\r\n")
+            if line.lstrip().startswith(("#", "!")):
+                comments.append(line)
+                run = 0
+            elif line.strip():
+                run += 1
+                if run >= HEADER_SCAN_LINES:
+                    break
     history = [ln for ln in comments if ln.startswith(HISTORY)]
     return [ln for ln in comments if not ln.startswith(HISTORY)], history
 
@@ -308,14 +329,35 @@ def stamp():
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def _write_arrow(path, header, table):
+    """Fast writer for large tables (pyarrow, multithreaded): same text as the
+    other writers (shortest exact representation of each value)."""
+    import pyarrow as pa
+    import pyarrow.csv as pacsv
+    data = pa.table({f"c{i}": table[:, i] for i in range(table.shape[1])})
+    with open(path, "wb") as fh:
+        if header:
+            fh.write(("\n".join(header) + "\n").encode("iso8859-15", "replace"))
+        pacsv.write_csv(data, fh, write_options=pacsv.WriteOptions(
+            include_header=False, delimiter="\t", quoting_style="none"))
+
+
 def write_table(path, header, x, channels, names):
-    """Header lines then tab-separated columns: x, then the channels in `names` order."""
+    """Header lines then tab-separated columns: x, then the channels in `names` order.
+    Large tables: pyarrow (about 1 s for 5 million rows) when installed, else
+    pandas (about 8 s), else plain Python."""
     cols = [np.asarray(x, dtype=float)] + [np.asarray(channels[n], dtype=float) for n in names]
     table = np.column_stack(cols)
+    if len(table) > 100_000:          # large files: fast writers when available
+        try:
+            _write_arrow(path, header, table)
+            return
+        except ImportError:
+            pass
     with open(path, "w", encoding="iso8859-15", errors="replace") as fh:
         if header:
             fh.write("\n".join(header) + "\n")
-        if len(table) > 100_000:          # large files: fast writer when available
+        if len(table) > 100_000:
             try:
                 import pandas as pd
                 # shortest exact representation of each value (reads back identical)
@@ -374,22 +416,26 @@ def expression_files(expr):
 def common_grid(series, interpolate=False, tol=1e-6):
     """X points for an expression. `series` = {key: (x, y)} (x sorted, MHz).
     Same X points everywhere -> those; otherwise GridMismatch, or (interpolate)
-    the points of the first file inside the range common to all the files.
+    the points of the file with the most points inside the range common to all
+    the files (the files with fewer points are interpolated onto them).
     Returns (x, {key: y on x}, interpolated keys)."""
     keys = list(series)
     x0 = series[keys[0]][0]
     same = all(series[k][0].size == x0.size and np.allclose(series[k][0], x0, rtol=0, atol=tol)
                for k in keys[1:])
     if same:
-        return x0, {k: series[k][1] for k in keys}, []
+        return x0, {k: series[k][1] for k in keys}, [], keys[0]
     if not interpolate:
         raise GridMismatch("The files do not have the same X points.")
     lo = max(series[k][0][0] for k in keys)
     hi = min(series[k][0][-1] for k in keys)
     if lo > hi:
         raise ValueError("These files have no X range in common.")
-    x = x0[(x0 >= lo) & (x0 <= hi)]
-    return x, {k: np.interp(x, *series[k]) for k in keys}, keys[1:]
+    inside = {k: series[k][0][(series[k][0] >= lo) & (series[k][0] <= hi)] for k in keys}
+    ref = max(keys, key=lambda k: inside[k].size)            # the most points
+    x = inside[ref]
+    return x, {k: series[k][1][(series[k][0] >= lo) & (series[k][0] <= hi)] if k == ref
+               else np.interp(x, *series[k]) for k in keys}, [k for k in keys if k != ref], ref
 
 
 def evaluate(expr, series, units, zero="ignore", interpolate=False):
@@ -406,9 +452,9 @@ def evaluate(expr, series, units, zero="ignore", interpolate=False):
     missing = [k for k in keys if k not in series]
     if missing:
         raise ValueError(f"Unknown file {missing[0]}.")
-    x, ys, interpolated = common_grid({k: series[k] for k in keys}, interpolate)
-    notes = [f"interpolated onto the X points of {keys[0]}: {', '.join(interpolated)}"] \
-        if interpolated else []
+    x, ys, interpolated, ref = common_grid({k: series[k] for k in keys}, interpolate)
+    notes = [f"interpolated onto the X points of {ref} (the most points): "
+             f"{', '.join(interpolated)}"] if interpolated else []
     pos = [0]
 
     def peek():

@@ -65,6 +65,8 @@ class CalibratePanel(QtWidgets.QWidget):
         self.active = False
         self.spec, self.peaks, self.fit, self.ref_cache = None, None, None, {}
         self.refs = []
+        self.cutoffs = {}         # (molecule, source) -> HITRAN cutoff, % of the strongest line
+        self.gear_icon = None     # set by the host (same icon as its other gear buttons)
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -125,16 +127,16 @@ class CalibratePanel(QtWidgets.QWidget):
         self.only_cover.toggled.connect(lambda _v: self.fill_tree())
         gl.addWidget(self.only_cover)
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setHeaderLabels(["Reference", "Range", "Source"])
+        self.tree.setHeaderLabels(["Source", "Spectral range", "Cutoff"])
+        self.tree.headerItem().setToolTip(
+            2, "HITRAN references: lines weaker than this percentage of the strongest line "
+               "(within the spectrum range) are not used. Click the wheel to change it.")
         self.tree.setMinimumHeight(180)
+        header = self.tree.header()
+        header.setStretchLastSection(False)      # the range column takes the free width,
+        header.setSectionResizeMode(1, qenum(QtWidgets.QHeaderView, "ResizeMode", "Stretch"))
         self.tree.itemChanged.connect(lambda _i, _c: self.refs_changed())
         gl.addWidget(self.tree)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("HITRAN intensity cutoff:"))
-        self.cutoff = number_edit("1e-22", "HITRAN lines weaker than this are not used")
-        self.cutoff.editingFinished.connect(self.refs_changed)
-        row.addWidget(self.cutoff)
-        gl.addLayout(row)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("4. Fit")
@@ -206,50 +208,116 @@ class CalibratePanel(QtWidgets.QWidget):
         self.find_peaks()
 
     def covers(self, r):
+        """A reference file (or a merged reference) has lines in the spectrum."""
         x = self.spec["x"]
+        if "intervals" in r:
+            return r["unknown"] or any(hi >= x[0] and lo <= x[-1] for lo, hi in r["intervals"])
         return r["lo"] is None or (r["hi"] >= x[0] and r["lo"] <= x[-1])
 
     def fill_tree(self):
-        """References grouped by molecule; those covering the spectrum first."""
+        """References grouped by molecule (H2O, CO2, then the others), the files
+        of one source merged; those covering the spectrum first."""
         if self.spec is None:
             return
         checked = set(self.checked_paths())
         self.tree.blockSignals(True)
         self.tree.clear()
         groups = {}
-        for r in self.refs:
-            if self.only_cover.isChecked() and not self.covers(r):
+        for g in K.group_references(self.refs):
+            if self.only_cover.isChecked() and not self.covers(g):
                 continue
-            groups.setdefault(r["molecule"], []).append(r)
-        for mol in sorted(groups, key=lambda m: (not any(self.covers(r) for r in groups[m]), m)):
-            top = QtWidgets.QTreeWidgetItem([mol, "", ""])
+            groups.setdefault(g["molecule"], []).append(g)
+        role = qenum(Qt, "ItemDataRole", "UserRole")
+        for mol in sorted(groups, key=lambda m: K.molecule_order(
+                m, any(self.covers(g) for g in groups[m]))):
+            top = QtWidgets.QTreeWidgetItem([mol, ""])
             top.setFlags(top.flags() | qenum(Qt, "ItemFlag", "ItemIsAutoTristate")
                          | qenum(Qt, "ItemFlag", "ItemIsUserCheckable"))
             self.tree.addTopLevelItem(top)
-            for r in sorted(groups[mol], key=lambda r: (not self.covers(r), r["lo"] or 0)):
-                it = QtWidgets.QTreeWidgetItem([r["file"], r["range"], r["source"]])
+            for g in sorted(groups[mol], key=lambda g: (not self.covers(g), g["source"] == "-",
+                                                        g["source"].lower())):
+                it = QtWidgets.QTreeWidgetItem([g["source"] if g["source"] != "-"
+                                                else "(no source)", g["range"]])
+                paths = [r["path"] for r in g["files"]]
                 it.setFlags(it.flags() | qenum(Qt, "ItemFlag", "ItemIsUserCheckable"))
-                it.setCheckState(0, qenum(Qt, "CheckState",
-                                          "Checked" if r["path"] in checked else "Unchecked"))
-                it.setData(0, qenum(Qt, "ItemDataRole", "UserRole"), r["path"])
-                it.setToolTip(0, r["path"])
-                if not self.covers(r):
-                    for c in range(3):
+                it.setCheckState(0, qenum(Qt, "CheckState", "Checked" if checked & set(paths)
+                                          else "Unchecked"))
+                it.setData(0, role, paths)
+                key = (mol, g["source"])
+                it.setData(1, role, key)
+                if any(p.lower().endswith(".par") for p in paths):   # HITRAN: intensities
+                    self.cutoffs.setdefault(key, K.default_cutoff(mol))
+                tip = (f"{mol} \u2013 {it.text(0)}: {g['range']}\nFiles:\n"
+                       + "\n".join(f"  {r['file']}   ({r['range']})" for r in g["files"]))
+                for c in range(2):
+                    it.setToolTip(c, tip)
+                if not self.covers(g):
+                    for c in range(2):
                         it.setForeground(c, QtGui.QBrush(QtGui.QColor("gray")))
                 top.addChild(it)
-            top.setExpanded(any(self.covers(r) for r in groups[mol]))
-        self.tree.resizeColumnToContents(1)
+                if key in self.cutoffs:
+                    self.tree.setItemWidget(it, 2, self._cutoff_widget(key))
+            top.setExpanded(any(self.covers(g) for g in groups[mol]))
+        self.tree.resizeColumnToContents(0)
+        widths = [self.tree.itemWidget(top.child(j), 2).sizeHint().width()
+                  for top in (self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount()))
+                  for j in range(top.childCount()) if self.tree.itemWidget(top.child(j), 2)]
+        self.tree.header().resizeSection(2, max(widths + [self.tree.header().sectionSizeHint(2)]))
         self.tree.blockSignals(False)
 
-    def checked_paths(self):
+    def _cutoff_widget(self, key):
+        """ "1 %" and a wheel button changing the cutoff of one HITRAN reference."""
+        w = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(w)
+        hl.setContentsMargins(2, 0, 2, 0)
+        hl.setSpacing(2)
+        label = QtWidgets.QLabel(f"{self.cutoffs[key]:g} %")
+        b = QtWidgets.QToolButton()
+        if self.gear_icon is not None:
+            b.setIcon(self.gear_icon)
+        else:
+            b.setText("\u2699")
+        b.setAutoRaise(True)
+        b.setToolTip(f"{key[0]} {key[1]}: HITRAN lines above {self.cutoffs[key]:g} % of the "
+                     "strongest line in the spectrum range. Click to change.")
+        b.clicked.connect(lambda: self.edit_cutoff(key, label, b))
+        hl.addWidget(label)
+        hl.addWidget(b)
+        return w
+
+    def edit_cutoff(self, key, label=None, button=None):
+        value, ok = QtWidgets.QInputDialog.getDouble(
+            self, "HITRAN cutoff",
+            f"{key[0]} \u2013 {key[1]}\nKeep the lines above this percentage of the strongest "
+            f"line\nin the spectrum range (default {K.default_cutoff(key[0]):g} %):",
+            self.cutoffs[key], 0.0, 100.0, 4)
+        if not ok:
+            return
+        self.cutoffs[key] = value
+        if label is not None:
+            label.setText(f"{value:g} %")
+        if button is not None:
+            button.setToolTip(f"{key[0]} {key[1]}: HITRAN lines above {value:g} % of the "
+                              "strongest line in the spectrum range. Click to change.")
+        self.refs_changed()
+
+    def checked_entries(self):
+        """[(label, [paths], cutoff % or None), ...] of the ticked references."""
         out = []
         for i in range(self.tree.topLevelItemCount()):
             top = self.tree.topLevelItem(i)
             for j in range(top.childCount()):
                 it = top.child(j)
                 if it.checkState(0) == qenum(Qt, "CheckState", "Checked"):
-                    out.append(it.data(0, qenum(Qt, "ItemDataRole", "UserRole")))
+                    role = qenum(Qt, "ItemDataRole", "UserRole")
+                    paths = it.data(0, role) or []
+                    key = tuple(it.data(1, role) or ())
+                    out.append((f"{top.text(0)} {it.text(0)}", list(paths),
+                                self.cutoffs.get(key)))
         return out
+
+    def checked_paths(self):
+        return [p for _label, paths, _c in self.checked_entries() for p in paths]
 
     # ------------------------------------------------------------- steps
     def value(self, edit, default):
@@ -276,17 +344,34 @@ class CalibratePanel(QtWidgets.QWidget):
         self.draw(rescale=True)
 
     def references(self):
-        """(per-file list of (path, freq, int), all frequencies) within the spectrum."""
-        cutoff = self.value(self.cutoff, 1e-22)
+        """(per-reference list of (label, freq, int, files used, cutoff %), all
+        frequencies) within the spectrum. Only the files of a merged reference
+        that overlap the spectrum are read; lines listed in two files are kept
+        once; HITRAN lines below the cutoff of their reference are left out."""
         x = self.spec["x"]
+        info = {r["path"]: r for r in self.refs}
         sets = []
-        for path in self.checked_paths():
-            key = (path, cutoff)
-            if key not in self.ref_cache:
-                self.ref_cache[key] = K.read_reference(path, cutoff)
-            fr, it = self.ref_cache[key]
-            m = (fr >= x[0]) & (fr <= x[-1])
-            sets.append((path, fr[m], it[m]))
+        for label, paths, percent in self.checked_entries():
+            frs, its, used = [], [], []
+            for path in paths:
+                if path in info and not self.covers(info[path]):
+                    continue
+                if path not in self.ref_cache:
+                    self.ref_cache[path] = K.read_reference(path, cutoff=0.0)
+                fr, it = self.ref_cache[path]
+                m = (fr >= x[0]) & (fr <= x[-1])
+                frs.append(fr[m])
+                its.append(it[m])
+                used.append(os.path.basename(path))
+            fr = np.concatenate(frs) if frs else np.array([])
+            it = np.concatenate(its) if its else np.array([])
+            _u, first = np.unique(np.round(fr, 6), return_index=True)    # duplicates
+            first = np.sort(first)
+            fr, it = fr[first], it[first]
+            if fr.size and percent is not None and any(p.lower().endswith(".par") for p in used):
+                keep = it >= percent / 100.0 * it.max()     # relative to the strongest line
+                fr, it = fr[keep], it[keep]
+            sets.append((label, fr, it, used, percent))
         allf = np.concatenate([s[1] for s in sets]) if sets else np.array([])
         return sets, allf
 
@@ -363,10 +448,10 @@ class CalibratePanel(QtWidgets.QWidget):
                             ax.axhline(v, color="red", linestyle="--", linewidth=1)
                 ax.legend(fontsize="small", loc="upper right")
                 sets, _ = self.references()
-                for k, (path, fr, it) in enumerate(sets):
+                for k, (label, fr, it, _used, _pct) in enumerate(sets):
                     if fr.size and it.max() > 0:
                         rx.vlines(fr, 0, it / it.max(), color=self.COLORS[k % len(self.COLORS)],
-                                  linewidth=1, label=os.path.basename(path))
+                                  linewidth=1, label=f"{label} ({fr.size} lines)")
                 if sets:
                     rx.legend(fontsize="x-small", loc="upper right")
                 rx.set_ylim(0, 1.05)

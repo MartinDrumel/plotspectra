@@ -23,7 +23,8 @@ QT_BINDINGS = ("PyQt6", "PySide6", "PyQt5", "PySide2")
 MIN_MATPLOTLIB = (3, 6)
 # module name -> (pip package, what it is used for)
 OPTIONAL = {"scipy": ("scipy", "baseline correction and calibration with references"),
-            "pandas": ("pandas", "faster loading and saving of large files")}
+            "pandas": ("pandas", "faster loading and saving of large files"),
+            "pyarrow": ("pyarrow", "fast saving of large files (millions of points)")}
 
 
 def installed(module):

@@ -22,7 +22,7 @@ tool_finished(panel, commit). Writing the results is done by the host
 import numpy as np
 import matplotlib as mpl
 from matplotlib.widgets import SpanSelector
-from matplotlib.backends.qt_compat import QtCore, QtWidgets
+from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 import baseline as B
 
@@ -38,7 +38,8 @@ def qenum(owner, enum_name, member):
 
 class BaselinePanel(QtWidgets.QWidget):
     """Subclasses implement items() -> list of dicts {key, label, x (MHz,
-    sorted), ch {name: y}, plot}."""
+    sorted), ch {name: y}, plot} and optionally kind (file type), unit and xs
+    (x in that unit, used by the slices method)."""
 
     def __init__(self, host):
         super().__init__()
@@ -54,22 +55,24 @@ class BaselinePanel(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
 
-        g = QtWidgets.QGroupBox("Files")
-        gl = QtWidgets.QVBoxLayout(g)
-        self.start_selected = QtWidgets.QRadioButton("Start with the selected file")
-        self.start_first = QtWidgets.QRadioButton("Start with the first loaded file")
-        self.only_current = QtWidgets.QRadioButton("Only the selected file")
-        self.start_selected.setToolTip("Then the next loaded files (Skip leaves a file unchanged)")
-        self.only_current.setToolTip("Correct the selected file only, then back to the display")
-        self.only_current.setChecked(True)
-        for rb in (self.start_selected, self.start_first, self.only_current):
-            rb.toggled.connect(lambda on: on and self.active and self.restart())
-            gl.addWidget(rb)
+        # which files: one compact list (the selected file by default)
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(6, 4, 6, 0)
+        row.addWidget(QtWidgets.QLabel("Files:"))
+        self.walk = QtWidgets.QComboBox()
+        self.walk.addItem("Only the selected file", "only")
+        self.walk.addItem("All loaded files, from the selected one", "selected")
+        self.walk.addItem("All loaded files, from the first one", "first")
+        self.walk.setToolTip("Only the selected file, or every loaded file one after the other "
+                             "(Apply & next keeps a correction, Skip leaves a file unchanged)")
+        self.walk.currentIndexChanged.connect(lambda _i: self.active and self.restart())
+        row.addWidget(self.walk, 1)
+        lay.addLayout(row)
         self.progress = QtWidgets.QLabel()
         self.progress.setWordWrap(True)
+        self.progress.setContentsMargins(6, 0, 6, 4)
         self.progress.setStyleSheet("font-weight: bold; color: #1a5fb4;")
-        gl.addWidget(self.progress)
-        lay.addWidget(g)
+        lay.addWidget(self.progress)
 
         g = QtWidgets.QGroupBox("Discard points")
         f = QtWidgets.QGridLayout(g)
@@ -96,7 +99,23 @@ class BaselinePanel(QtWidgets.QWidget):
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("Baseline")
-        f = QtWidgets.QGridLayout(g)
+        gl = QtWidgets.QVBoxLayout(g)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Method:"))
+        self.method = QtWidgets.QComboBox()
+        self.method.addItem("Savitzky-Golay (window in points)", "savgol")
+        self.method.addItem("Slices (width in the spectrum unit)", "slices")
+        self.method.setToolTip("Savitzky-Golay: submm scans (default). Slices: large spectra "
+                               "with dense lines, e.g. FT-IR (default for FT-IR files)")
+        self.method.currentIndexChanged.connect(lambda _i: (self._show_method(),
+                                                            self.recompute()))
+        row.addWidget(self.method, 1)
+        gl.addLayout(row)
+
+        # Savitzky-Golay
+        self.sg_box = QtWidgets.QWidget()
+        f = QtWidgets.QGridLayout(self.sg_box)
+        f.setContentsMargins(0, 0, 0, 0)
         self.win = QtWidgets.QSpinBox()
         self.win.setRange(3, 999999)
         self.win.setSingleStep(2)
@@ -125,22 +144,158 @@ class BaselinePanel(QtWidgets.QWidget):
         f.addWidget(QtWidgets.QLabel("Anchor baseline:"), 3, 0)
         f.addWidget(self.anchor_first, 3, 1)
         f.addWidget(self.anchor_last, 3, 2)
+        gl.addWidget(self.sg_box)
+
+        # slices
+        self.sl_box = QtWidgets.QWidget()
+        f = QtWidgets.QFormLayout(self.sl_box)
+        f.setContentsMargins(0, 0, 0, 0)
+
+        def width_spin(tip):
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setDecimals(4)
+            sp.setRange(1e-4, 1e9)
+            sp.setKeyboardTracking(False)
+            sp.setToolTip(tip)
+            sp.valueChanged.connect(lambda _v: self.changed())
+            return sp
+        self.width1 = width_spin("Profile #1: one baseline value per slice of this width. Fine "
+                                 "enough to follow the fringes (e.g. 0.5 cm-1)")
+        self.width1_label = QtWidgets.QLabel("Profile #1 width:")
+        f.addRow(self.width1_label, self.width1)
+        self.b_add2 = QtWidgets.QPushButton("+ Add a second profile (#2)")
+        self.b_add2.setToolTip("A coarser profile: slow baseline and contour of the unresolved "
+                               "bands, added back with \u201coriginal \u2212 #1 + #2\u201d")
+        self.b_add2.clicked.connect(lambda: self.set_second(True))
+        f.addRow(self.b_add2)
+        self.row2 = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(self.row2)
+        hl.setContentsMargins(0, 0, 0, 0)
+        self.width2 = width_spin(f"Profile #2 width (default {B.SECOND_FACTOR} x profile #1)")
+        self.b_rm2 = QtWidgets.QToolButton()
+        self.b_rm2.setText("\u2715")
+        self.b_rm2.setToolTip("Remove profile #2")
+        self.b_rm2.clicked.connect(lambda: self.set_second(False))
+        self.has_second = False
+        hl.addWidget(self.width2, 1)
+        hl.addWidget(self.b_rm2)
+        self.width2_label = QtWidgets.QLabel("Profile #2 width:")
+        f.addRow(self.width2_label, self.row2)
+        self.src2 = QtWidgets.QComboBox()
+        for key, text in B.PROFILE2_SOURCES.items():
+            self.src2.addItem(text, key)
+        self.src2.setToolTip("Local minima (absorbance) or maxima (transmittance) of each slice: "
+                             "the floor under the lines and the unresolved bands. Smoothed slices: "
+                             "as profile #1, with wider slices")
+        self.src2.currentIndexChanged.connect(lambda _i: (self._show_shift(), self.changed()))
+        self.src2_label = QtWidgets.QLabel("Profile #2 from:")
+        f.addRow(self.src2_label, self.src2)
+        self.env_shift = QtWidgets.QDoubleSpinBox()
+        self.env_shift.setRange(-20, 50)
+        self.env_shift.setDecimals(1)
+        self.env_shift.setSingleStep(0.5)
+        self.env_shift.setValue(B.DEFAULT_ENV_SHIFT)
+        self.env_shift.setKeyboardTracking(False)
+        self.env_shift.setSuffix(" \u00d7 noise")
+        self.env_shift.setToolTip("The trace of the local minima (maxima) is moved up (down) by "
+                                  "this x the noise level: the extremes of noisy data lie a few "
+                                  "noise sigma beyond the true level")
+        self.env_shift.valueChanged.connect(lambda _v: self.changed())
+        self.shift_label = QtWidgets.QLabel("Profile #2 shift:")
+        f.addRow(self.shift_label, self.env_shift)
+        self.mode = QtWidgets.QComboBox()
+        for key, text in B.RESULT_MODES.items():
+            self.mode.addItem(text, key)
+        self.mode.setToolTip("original \u2212 #1 + 1: back to values around 1 (transmittance)")
+        self.mode.currentIndexChanged.connect(lambda _i: (self.changed(), self._show_custom()))
+        f.addRow("Result:", self.mode)
+        self.custom = QtWidgets.QLineEdit(B.DEFAULT_CUSTOM)
+        self.custom.setToolTip("Formula of original, #1, #2 and numbers with + \u2212 * / ^ "
+                               "and parentheses, e.g. original - #1 + 2*#2 - 1")
+        self.custom.setPlaceholderText("e.g. original - #1 + 2*#2 - 1")
+        self.custom.textChanged.connect(lambda _t: self._check_custom())
+        self.custom_label = QtWidgets.QLabel("Formula:")
+        f.addRow(self.custom_label, self.custom)
+        self.lines = QtWidgets.QComboBox()
+        self.lines.addItem("up (absorbance)", "up")
+        self.lines.addItem("down (transmittance)", "down")
+        self.lines.setToolTip("Side of the baseline where the molecular lines are: they are "
+                              "ignored when the baseline is computed")
+        self.lines.currentIndexChanged.connect(lambda _i: self._lines_changed())
+        f.addRow("Lines point:", self.lines)
+        self.percentile = QtWidgets.QDoubleSpinBox()
+        self.percentile.setRange(1, 50)
+        self.percentile.setDecimals(0)
+        self.percentile.setValue(B.DEFAULT_PERCENTILE)
+        self.percentile.setKeyboardTracking(False)
+        self.percentile.setToolTip("First guess of each slice: this percentile on the side away "
+                                   "from the lines; then the median of the points kept")
+        self.percentile.valueChanged.connect(lambda _v: self.changed())
+        f.addRow("First guess (percentile):", self.percentile)
+        self.k = QtWidgets.QDoubleSpinBox()
+        self.k.setRange(0.5, 100)
+        self.k.setDecimals(1)
+        self.k.setValue(B.DEFAULT_K)
+        self.k.setKeyboardTracking(False)
+        self.k.setToolTip("Points farther than this x the local noise on the side of the lines "
+                          "are ignored (as the outlier removal of the Savitzky-Golay method)")
+        self.k.valueChanged.connect(lambda _v: self.changed())
+        f.addRow("Reject lines above (\u00d7 noise):", self.k)
+        self.widen = QtWidgets.QDoubleSpinBox()
+        self.widen.setRange(0, 20)
+        self.widen.setDecimals(1)
+        self.widen.setSingleStep(0.5)
+        self.widen.setValue(B.DEFAULT_WIDEN)
+        self.widen.setKeyboardTracking(False)
+        self.widen.setPrefix("\u00b1 ")
+        self.widen.setSuffix(" \u00d7 line width")
+        self.widen.setToolTip("How much is taken out around each line: the points rejected "
+                              "as a line are widened by this factor x their width on each side, "
+                              "so the wings of the strong lines are left out too (0: only the "
+                              "points above the threshold). Check the black curve: points used.")
+        self.widen.valueChanged.connect(lambda _v: self.changed())
+        f.addRow("Remove around lines:", self.widen)
+        row = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        self.mask_lines = QtWidgets.QCheckBox("\u00b1")
+        self.mask_lines.setToolTip("Also ignore the lines found by a rough peak finder, over "
+                                   "\u00b1 this number of FWHM around each line")
+        self.mask_lines.toggled.connect(lambda _v: self.changed())
+        self.fwhm_n = QtWidgets.QDoubleSpinBox()
+        self.fwhm_n.setRange(0.5, 20)
+        self.fwhm_n.setDecimals(1)
+        self.fwhm_n.setValue(B.DEFAULT_FWHM_N)
+        self.fwhm_n.setKeyboardTracking(False)
+        self.fwhm_n.setSuffix(" FWHM")
+        self.fwhm_n.valueChanged.connect(lambda _v: self.mask_lines.isChecked() and self.changed())
+        hl.addWidget(self.mask_lines)
+        hl.addWidget(self.fwhm_n, 1)
+        f.addRow("Mask peak-finder lines:", row)
+        self.b_test = QtWidgets.QPushButton("Test")
+        self.b_test.setToolTip("Compute and show the baseline with the current settings "
+                               "(changes are not applied until you test them)")
+        self.b_test.clicked.connect(lambda: self.recompute(fit_y=True))
+        f.addRow(self.b_test)
+        gl.addWidget(self.sl_box)
+        self._dirty = False
+        self.unit = None
+        self.set_second(False, recompute=False)
+        self._show_method()
         lay.addWidget(g)
 
-        g = QtWidgets.QGroupBox("File")
-        f = QtWidgets.QGridLayout(g)
-        self.b_prev = QtWidgets.QPushButton("◀ Previous")
-        self.b_next = QtWidgets.QPushButton("Apply && next ▶")
-        self.b_skip = QtWidgets.QPushButton("Skip ▶")
-        self.b_next.setToolTip("Keep the corrected spectrum and go to the next file")
+        # several files: previous / skip (hidden when one file only)
+        self.walk_row = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(self.walk_row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        self.b_prev = QtWidgets.QPushButton("\u25c0 Previous")
+        self.b_skip = QtWidgets.QPushButton("Skip \u25b6")
         self.b_skip.setToolTip("Leave this file unchanged and go to the next file")
         self.b_prev.clicked.connect(self.previous)
-        self.b_next.clicked.connect(self.apply_next)
         self.b_skip.clicked.connect(self.skip)
-        f.addWidget(self.b_prev, 0, 0)
-        f.addWidget(self.b_next, 0, 1)
-        f.addWidget(self.b_skip, 1, 0, 1, 2)
-        lay.addWidget(g)
+        hl.addWidget(self.b_prev)
+        hl.addWidget(self.b_skip)
+        lay.addWidget(self.walk_row)
 
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
@@ -148,10 +303,15 @@ class BaselinePanel(QtWidgets.QWidget):
         self.load_check = QtWidgets.QCheckBox("Load the corrected files and hide the originals")
         self.load_check.setChecked(True)
         lay.addWidget(self.load_check)
+        row = QtWidgets.QHBoxLayout()
+        self.b_next = QtWidgets.QPushButton("Apply")
+        self.b_next.clicked.connect(self.apply_next)
         self.btn_cancel = QtWidgets.QPushButton("Cancel")
         self.btn_cancel.setToolTip("Stop and drop the corrections (no file is changed)")
         self.btn_cancel.clicked.connect(lambda: self.host.tool_finished(self, False))
-        lay.addWidget(self.btn_cancel)
+        row.addWidget(self.b_next)
+        row.addWidget(self.btn_cancel)
+        lay.addLayout(row)
         lay.addStretch()
         self.set_enabled()
 
@@ -171,21 +331,134 @@ class BaselinePanel(QtWidgets.QWidget):
         self.restart()
 
     def restart(self):
-        """(Re)start the walk over all the files; decisions are kept."""
+        """(Re)start the walk over the files (the selected one, or all of
+        them); decisions are kept."""
         keys = self.all_keys
-        if self.only_current.isChecked():
+        mode = self.walk.currentData()
+        if mode == "only":
             keys = [self.selected_key if self.selected_key in keys else keys[0]] if keys else []
-        elif self.start_selected.isChecked() and self.selected_key in keys:
+        elif mode == "selected" and self.selected_key in keys:
             i = keys.index(self.selected_key)
             keys = keys[i:] + keys[:i]
         self.keys, self.pos = list(keys), 0
         self.show_file()
 
+    def _show_method(self):
+        slices = self.method.currentData() == "slices"
+        self.sg_box.setVisible(not slices)
+        self.sl_box.setVisible(slices)
+
+    def set_second(self, on, recompute=True):
+        """Add / remove profile #2 (default width: SECOND_FACTOR x profile #1)."""
+        if on and not self.has_second:
+            self.width2.blockSignals(True)
+            self.width2.setValue(B.SECOND_FACTOR * self.width1.value())
+            self.width2.blockSignals(False)
+        self.has_second = bool(on)
+        for w in (self.row2, self.width2_label, self.src2, self.src2_label):
+            w.setVisible(on)
+        self._show_shift()
+        self.b_add2.setVisible(not on)
+        item = self.mode.model().item(2)
+        if item is not None:
+            item.setEnabled(on)
+        self.mode.blockSignals(True)
+        if on and self.mode.currentData() != "custom":
+            self.mode.setCurrentIndex(2)
+        elif not on and self.mode.currentIndex() == 2:
+            self.mode.setCurrentIndex(0)
+        self.mode.blockSignals(False)
+        self._show_custom()
+        if recompute:            # adding / removing profile #2: the result is shown at once
+            if self.active and self.key() is not None:
+                self.recompute(fit_y=True)
+            else:
+                self.changed()
+
+    def _show_custom(self):
+        on = self.mode.currentData() == "custom"
+        self.custom.setVisible(on)
+        self.custom_label.setVisible(on)
+        if on:
+            self._check_custom()
+
+    def _check_custom(self):
+        """Check the formula as it is typed (red when it cannot be used)."""
+        try:
+            B.result_expression(self.custom.text(), np.zeros(1), np.zeros(1),
+                                np.zeros(1) if self.has_second else None)
+            self.custom.setStyleSheet("")
+            self.custom.setToolTip("Formula of original, #1, #2 and numbers with + \u2212 * / ^ "
+                                   "and parentheses, e.g. original - #1 + 2*#2 - 1")
+            ok = True
+        except ValueError as e:
+            self.custom.setStyleSheet("color: #c0392b;")
+            self.custom.setToolTip(str(e))
+            ok = False
+        if self.mode.currentData() == "custom":
+            if self.custom.hasFocus() or not ok:
+                self.changed()
+            if not ok and self.active:
+                self.status.setText(f"Formula: {self.custom.toolTip()}")
+        return ok
+
+    def _show_shift(self):
+        on = self.has_second and self.src2.currentData() in ("min", "max")
+        self.env_shift.setVisible(on)
+        self.shift_label.setVisible(on)
+
+    def _lines_changed(self):
+        """Lines up (absorbance): profile #2 from the minima; down: the maxima."""
+        if self.src2.currentData() in ("min", "max"):
+            self.src2.blockSignals(True)
+            self.src2.setCurrentIndex(self.src2.findData(
+                "min" if self.lines.currentData() == "up" else "max"))
+            self.src2.blockSignals(False)
+        self.changed()
+
+    def changed(self):
+        """A setting of the slices method changed: shown after Test."""
+        if not self.active or self.key() is None:
+            return
+        self._dirty = True
+        self.status.setText("Settings changed: press <b>Test</b> to see them.")
+        self.b_test.setStyleSheet("font-weight: bold;")
+
+    def defaults_for(self, it):
+        """Method, side of the lines and slice width from the file type and unit."""
+        kind, unit = it.get("kind", ""), it.get("unit")
+        widgets = (self.method, self.lines, self.width1, self.width2, self.src2)
+        for w in widgets:
+            w.blockSignals(True)
+        self.method.setCurrentIndex(1 if kind.startswith("ftir") else 0)
+        self.lines.setCurrentIndex(1 if kind in ("ftir_transmittance", "ftir_transmission")
+                                   else 0)
+        self.src2.setCurrentIndex(self.src2.findData("slices"))   # default: smoothed slices
+        if unit != self.unit:            # new unit: default widths
+            xs = np.asarray(it.get("xs", it["x"]), dtype=float)
+            span = float(np.nanmax(xs) - np.nanmin(xs)) if xs.size else 1.0
+            w1 = B.DEFAULT_WIDTH_CM if unit == "cm-1" else float(f"{span / 200:.2g}" or 1)
+            self.width1.setValue(w1)
+            self.width2.setValue(B.SECOND_FACTOR * w1)
+            self.unit = unit
+            label = f" ({unit})" if unit else ""
+            self.width1_label.setText(f"Profile #1 width{label}:")
+            self.width2_label.setText(f"Profile #2 width{label}:")
+        for w in widgets:
+            w.blockSignals(False)
+        self._show_method()
+        self._show_shift()
+
     def set_enabled(self):
         k = self.key() if self.active else None
         for w in (self.b_next, self.b_skip):
             w.setEnabled(k is not None)
+        last = self.pos >= len(self.keys) - 1
+        self.b_next.setText("Apply" if last else "Apply && next \u25b6")
+        self.b_next.setToolTip("Keep the corrected spectrum" if last else
+                               "Keep the corrected spectrum and go to the next file")
         self.b_prev.setEnabled(self.active and self.pos > 0)
+        self.walk_row.setVisible(len(self.keys) > 1)     # one file: no previous / skip
         self.btn_cancel.setEnabled(self.active)
 
     def key(self):
@@ -207,38 +480,87 @@ class BaselinePanel(QtWidgets.QWidget):
             s = d["settings"]
             self.discard = {"first": s["n_first"], "last": s["n_last"],
                             "windows": list(s["windows"])}
+        self.defaults_for(self.items_by_key[k])
         self.set_enabled()
         self.recompute(rescale=True)
 
     def settings(self):
-        return {"window": B.ensure_odd(self.win.value()), "poly": B.DEFAULT_POLY,
-                "outlier": self.outlier.value(), "n_first": self.discard["first"],
-                "n_last": self.discard["last"], "windows": list(self.discard["windows"]),
-                "straight": self.straight.isChecked(),
-                "anchor_first": self.anchor_first.isChecked(),
-                "anchor_last": self.anchor_last.isChecked()}
+        s = {"window": B.ensure_odd(self.win.value()), "poly": B.DEFAULT_POLY,
+             "outlier": self.outlier.value(), "n_first": self.discard["first"],
+             "n_last": self.discard["last"], "windows": list(self.discard["windows"]),
+             "straight": self.straight.isChecked(),
+             "anchor_first": self.anchor_first.isChecked(),
+             "anchor_last": self.anchor_last.isChecked(),
+             "method": self.method.currentData()}
+        if s["method"] == "slices":
+            s.update({"width1": self.width1.value(),
+                      "width2": self.width2.value() if self.has_second else None,
+                      "profile2": self.src2.currentData(),
+                      "env_shift": self.env_shift.value(),
+                      "lines": self.lines.currentData(), "percentile": self.percentile.value(),
+                      "k": self.k.value(), "widen": self.widen.value(),
+                      "mask_lines": self.mask_lines.isChecked(),
+                      "fwhm_n": self.fwhm_n.value(), "mode": self.mode.currentData(),
+                      "custom": self.custom.text().strip(),
+                      "unit": self.unit})
+        return s
 
-    def recompute(self, rescale=False):
+    def recompute(self, rescale=False, fit_y=False):
         k = self.key() if self.active else None
         if k is None:
             return
+        self._dirty = False
+        self.b_test.setStyleSheet("")
         if self.win.value() != B.ensure_odd(self.win.value()):
             self.win.setValue(B.ensure_odd(self.win.value()))
         it = self.items_by_key[k]
         s = self.settings()
+        args = {key: v for key, v in s.items() if key != "unit"}
+        QtWidgets.QApplication.setOverrideCursor(
+            QtGui.QCursor(qenum(Qt, "CursorShape", "WaitCursor")))
         try:
-            x, ch, pv = B.correct(it["x"], it["ch"], it["plot"], **s)
+            run = getattr(self.host, "run_busy", None)     # keeps the window answering
+            job = (lambda: B.correct(it["x"], it["ch"], it["plot"], xs=it.get("xs"), **args))
+            x, ch, pv = (run("Computing the baseline\u2026", job) if run and len(it["x"]) > 200000
+                         else job())
             self.result, self.preview = (x, ch, s), pv
-            self.status.setText(f"{len(x)}/{len(it['x'])} points kept, "
-                                f"{pv['outliers']} outlier point(s) interpolated.")
+            if s["method"] == "slices":
+                self.status.setText(
+                    f"{len(x)}/{len(it['x'])} points kept; profile #1: {pv['nodes']} slices, "
+                    f"{pv['outliers']} line point(s) ignored"
+                    + (f", {pv['masked']} masked by the peak finder" if s["mask_lines"] else "")
+                    + ".")
+            else:
+                self.status.setText(f"{len(x)}/{len(it['x'])} points kept, "
+                                    f"{pv['outliers']} outlier point(s) interpolated.")
         except (ValueError, np.linalg.LinAlgError) as e:
             self.result = self.preview = None
-            self.status.setText(f"Cannot compute a baseline ({e}): use Skip.")
-        self.draw(rescale)
+            if s.get("mode") == "custom" and not self._check_custom():
+                self.status.setText(f"Formula: {e} \u2013 correct it, then Test.")
+            else:
+                self.status.setText(f"Cannot compute a baseline ({e}): use Skip.")
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.draw(rescale, fit_y=fit_y)
 
     # ------------------------------------------------------------- plotting
-    def draw(self, rescale=True):
-        """Draw the current file in the main plot (keeps the zoom unless rescale)."""
+    @staticmethod
+    def _fit_y(ax, lo, hi):
+        """Vertical range of the curves of `ax` between lo and hi (x), 4 % margins."""
+        ymin, ymax = np.inf, -np.inf
+        for line in ax.get_lines():
+            x = np.asarray(line.get_xdata(), dtype=float)
+            y = np.asarray(line.get_ydata(), dtype=float)
+            sel = (x >= min(lo, hi)) & (x <= max(lo, hi)) & np.isfinite(y)
+            if sel.any():
+                ymin, ymax = min(ymin, y[sel].min()), max(ymax, y[sel].max())
+        if np.isfinite(ymin) and np.isfinite(ymax):
+            pad = 0.04 * (ymax - ymin) or 0.5 * abs(ymax) or 1.0
+            ax.set_ylim(ymin - pad, ymax + pad)
+
+    def draw(self, rescale=True, fit_y=False):
+        """Draw the current file in the main plot (keeps the zoom unless rescale;
+        fit_y: keeps the horizontal zoom, both panels fitted vertically)."""
         if not self.active:
             return
         fig = self.host.figure
@@ -263,14 +585,29 @@ class BaselinePanel(QtWidgets.QWidget):
             it, pv = self.items_by_key[k], self.preview
             if pv is not None:
                 xd = self.host.to_display(pv["x"])
-                ax1.plot(xd, pv["raw"], color="black", linewidth=1, label="Raw spectrum")
-                ax1.plot(xd, pv["clean"], color="0.7", linewidth=1,
-                         label="Outliers removed (interp.)")
-                lab = ("Straight line baseline" if self.straight.isChecked()
+                slices = self.method.currentData() == "slices"
+                if pv.get("used") is not None:     # slices: the points the baseline is made of
+                    ax1.plot(xd, pv["raw"], color="0.75", linewidth=1,
+                             label="Raw spectrum (lines left out: gray)")
+                    ax1.plot(xd, pv["used"], color="black", linewidth=1,
+                             label="Points used for the baseline")
+                else:
+                    ax1.plot(xd, pv["raw"], color="black", linewidth=1, label="Raw spectrum")
+                if pv["clean"] is not None:
+                    ax1.plot(xd, pv["clean"], color="0.7", linewidth=1,
+                             label="Outliers removed (interp.)")
+                u = f" {self.unit}" if self.unit else ""
+                lab = (f"Profile #1 ({self.width1.value():g}{u})" if slices else
+                       "Straight line baseline" if self.straight.isChecked()
                        else f"SavGol baseline (win={B.ensure_odd(self.win.value())})")
                 ax1.plot(xd, pv["baseline"], color="red", linewidth=1.5, label=lab)
-                ax2.plot(xd, pv["raw"] - pv["baseline"], color="green", linewidth=1,
-                         label="Corrected")
+                if pv.get("baseline2") is not None:
+                    ax1.plot(xd, pv["baseline2"], color="tab:blue", linewidth=1.5,
+                             label=f"Profile #2 ({self.width2.value():g}{u})")
+                formula = (self.custom.text().strip() if self.mode.currentData() == "custom"
+                           else self.mode.currentText())
+                ax2.plot(xd, pv["corrected"], color="green", linewidth=1,
+                         label=("Corrected: " + formula) if slices else "Corrected")
                 ax2.legend(fontsize="small", loc="upper right")
             else:
                 ax1.plot(self.host.to_display(it["x"]), it["ch"][it["plot"]], color="black",
@@ -278,7 +615,8 @@ class BaselinePanel(QtWidgets.QWidget):
             for lo, hi in self.discard["windows"]:
                 a, b = self.host.to_display(np.array([lo, hi]))
                 ax1.axvspan(min(a, b), max(a, b), color="red", alpha=0.15)
-            ax1.legend(fontsize="small", loc="upper right")
+            if ax1.get_legend_handles_labels()[0]:
+                ax1.legend(fontsize="small", loc="upper right")
             ax1.set_ylabel("Intensity")
             ax2.set_ylabel("Corrected")
             ax2.set_xlabel(self.host.xlabel())
@@ -287,8 +625,12 @@ class BaselinePanel(QtWidgets.QWidget):
                 ax.fmt_xdata = lambda v: f"{v:.10g}"
             if view is not None:
                 ax1.set_xlim(view[0])
-                ax1.set_ylim(view[1])
-                ax2.set_ylim(view[2])
+                if fit_y:                  # after Test: the new result fills the panels
+                    for ax in (ax1, ax2):
+                        self._fit_y(ax, *view[0])
+                else:
+                    ax1.set_ylim(view[1])
+                    ax2.set_ylim(view[2])
         self.host.canvas.draw_idle()
         if self.b_windows.isChecked():
             self.make_span()
@@ -344,6 +686,11 @@ class BaselinePanel(QtWidgets.QWidget):
     def apply_next(self):
         k = self.key()
         if k is None:
+            return
+        if self._dirty and self.method.currentData() == "slices":
+            self.recompute()          # show what will be applied before keeping it
+            self.status.setText(self.status.text() + "<br><b>The settings had changed: the "
+                                "result above uses them now. Press Apply again to keep it.</b>")
             return
         if self.result is None:
             self.status.setText("No baseline for this file: use Skip.")
