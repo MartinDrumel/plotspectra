@@ -152,7 +152,8 @@ class FitPanel(QtWidgets.QWidget):
         self.fm.setSpecialValueText("off")
         self.fm.setMinimumWidth(60)
         self.fm.setKeyboardTracking(False)
-        self.fm.setToolTip("FM deviation of the source (at the output frequency). Off: the "
+        self.fm.setToolTip("FM deviation of the source at the output frequency (after the "
+                           "multiplier, as written in the file headers). Off: the "
                            "trace is the derivative of the profile (small deviation). Else "
                            "the 1f / 2f trace is the harmonic of the line seen through the "
                            "modulation, wider than the derivative.")
