@@ -3098,6 +3098,23 @@ class LineFitPanel(FitPanel):
         stem = os.path.splitext(os.path.basename(self.file.path))[0]
         return os.path.join(processed_dir(self.file.path), f"{stem}_fit.txt")
 
+    def header_harmonic(self):
+        """AM/FM files: 'Harmonic mode : 2F' (first lock-in, channels X1 Y1) or
+        'Harmonic mode 2 : 1F' (second demodulation, X2 Y2) -> 2 or 1."""
+        if self.file is None or self.file.kind != "amfm" or not os.path.isfile(self.file.path):
+            return None
+        try:
+            header, _hist = M.header_lines(self.file.path)
+        except (OSError, UnicodeDecodeError):
+            return None
+        channel = main_series(self.file)[2]
+        second = channel.endswith("2")
+        for ln in header:
+            m = re.search(r"Harmonic\s*mode\s*(2)?\s*:\s*([12])\s*F", ln, re.IGNORECASE)
+            if m and bool(m.group(1)) == second:
+                return int(m.group(2))
+        return None
+
     def header_fm_hz(self):
         """'FM Deviation (Hz) : 180,000E+3' (or kHz / MHz) in the file header."""
         if self.file is None or not os.path.isfile(self.file.path):

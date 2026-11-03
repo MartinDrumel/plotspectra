@@ -285,6 +285,11 @@ class FitPanel(QtWidgets.QWidget):
         """FM deviation (Hz) written in the header of the file, or None."""
         return None
 
+    def header_harmonic(self):
+        """Detection harmonic of the fitted channel (1 or 2) from the file
+        header, or None: sets the default trace (first / second derivative)."""
+        return None
+
     # ------------------------------------------------------------- FM deviation
     def _fm_units(self):
         """Display units per kHz (None: no FM for this unit, e.g. cm-1)."""
@@ -332,6 +337,11 @@ class FitPanel(QtWidgets.QWidget):
             for w in (self.width, self.auto_width):
                 w.blockSignals(False)
         self.width_label.setText(f"Starting FWHM ({self.unit()}):")
+        harm = self.header_harmonic() if self.spec is not None else None
+        if harm in (1, 2) and self.derivative.isEnabled():     # (not Blackman-Harris)
+            self.derivative.blockSignals(True)
+            self.derivative.setCurrentIndex(self.derivative.findData(harm))
+            self.derivative.blockSignals(False)
         hz = self.header_fm_hz() if self.spec is not None else None
         self.fm.blockSignals(True)
         self.fm.setValue(hz / 1e3 if hz else 0.0)
