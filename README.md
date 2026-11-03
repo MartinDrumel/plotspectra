@@ -58,7 +58,11 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   formula of them.
 - **Analyze**: identify a peak by clicking on it: its frequency and the lines
   around it from Splatalogue (millimeter-wave spectra) or HITRAN (FT-IR), queried
-  online (an internet connection is needed; no account).
+  online (an internet connection is needed; no account). Line profile fit:
+  Gaussian, Lorentzian, Voigt, Blackman-Harris or Doppler doublets, as normal,
+  first or second derivative traces (with the FM deviation of the source, read
+  from the file header or typed, for frequency-modulated spectra); click on the
+  peaks to fit them; results, fit trace and residuals saved in `Processed/`.
 
 ## Calibration references
 

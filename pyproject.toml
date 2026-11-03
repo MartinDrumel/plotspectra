@@ -25,6 +25,7 @@ py-modules = [
     "plotSpectraGUI", "dependencies", "functionsPlots", "manipulations",
     "duplicates", "duplicatesPanel", "baseline", "baselinePanel",
     "catconv", "simulatePanel", "calibration", "calibratePanel", "linedb",
+    "lineshapes", "fitPanel",
 ]
 
 [tool.setuptools.data-files]

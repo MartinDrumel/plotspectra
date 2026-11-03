@@ -43,6 +43,7 @@ import catconv  # noqa: E402
 import calibration as K  # noqa: E402
 import linedb  # noqa: E402
 from calibratePanel import CalibratePanel  # noqa: E402
+from fitPanel import FitPanel  # noqa: E402
 
 
 
@@ -1160,6 +1161,16 @@ def make_icon(name, color):
         wave(6, 58, 40, 8)
         p.setPen(QtGui.QPen(QtGui.QColor("#c0392b"), 4))
         p.drawLine(P(14, 10), P(50, 36))
+    elif name == "fit":                # data points and a fitted profile
+        pen.setWidth(3)
+        p.setPen(pen)
+        xs = np.linspace(4, 60, 60)
+        polyline(*zip(xs, 54 - 40 * np.exp(-((xs - 32) / 9) ** 2)))
+        p.setPen(QtGui.QPen(QtGui.QColor("#DC267F"), 1))
+        p.setBrush(QtGui.QColor("#DC267F"))
+        for xx in (10, 18, 24, 28, 32, 36, 40, 46, 54):
+            yy = 54 - 40 * np.exp(-((xx - 32) / 9) ** 2)
+            p.drawEllipse(QtCore.QPointF(xx, yy), 2.6, 2.6)
     elif name == "identify":           # a peak and a question mark
         polyline((4, 56), (16, 54), (22, 44), (26, 14), (30, 44), (36, 54), (60, 56))
         font = QtGui.QFont()
@@ -3058,6 +3069,64 @@ class CalibrateRefPanel(CalibratePanel):
         return True
 
 
+class LineFitPanel(FitPanel):
+    """Fit tab: line profile fits of the spectrum selected in the main list
+    (in the plot unit); reloaded when another spectrum is selected."""
+
+    single_output = False
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main, self.results, self.file = main, [], None
+        self.load_check = QtWidgets.QCheckBox()      # (host interface; nothing is written)
+
+    def spectrum(self):
+        f = self.main.current_file()
+        if f is None or f.kind in ("catalog", "simulation") or not f.freq.size:
+            self.file = None
+            return None
+        self.file = f
+        x = from_mhz(f.freq_mhz, self.main.display_unit)
+        y = np.asarray(main_series(f)[0], dtype=float)
+        order = np.argsort(x, kind="stable")
+        ok = np.isfinite(x[order]) & np.isfinite(y[order])
+        return {"key": f.path, "label": f.label, "x": x[order][ok], "y": y[order][ok]}
+
+    def default_save_path(self):
+        if self.file is None:
+            return "fit_results.txt"
+        stem = os.path.splitext(os.path.basename(self.file.path))[0]
+        return os.path.join(processed_dir(self.file.path), f"{stem}_fit.txt")
+
+    def header_fm_hz(self):
+        """'FM Deviation (Hz) : 180,000E+3' (or kHz / MHz) in the file header."""
+        if self.file is None or not os.path.isfile(self.file.path):
+            return None
+        try:
+            header, _hist = M.header_lines(self.file.path)
+        except (OSError, UnicodeDecodeError):
+            return None
+        scale = {"hz": 1.0, "khz": 1e3, "mhz": 1e6}
+        for ln in header:
+            m = re.search(r"FM\s*dev[a-z.]*\s*(?:\((k|M)?Hz\))?\s*[:=]\s*([-+0-9.,Ee]+)", ln,
+                          re.IGNORECASE)
+            if m:
+                try:
+                    v = float(m.group(2).replace(",", "."))
+                except ValueError:
+                    continue
+                return abs(v) * scale[((m.group(1) or "") + "hz").lower()] or None
+        return None
+
+    def draw(self, keep_view=False, rescale=None):
+        cur = self.main.current_file()
+        if self.active and cur is not None and cur is not self.file \
+                and cur.kind not in ("catalog", "simulation"):
+            self.open()                          # another spectrum selected: start again
+            return
+        super().draw(keep_view, rescale)
+
+
 class CleanDuplicatesPanel(DuplicatesPanel):
     """Clean duplicates tab: the loaded spectra (catalogs excluded), gray files
     listed but unticked. Finish: combined traces written to Processed, the files
@@ -3393,6 +3462,10 @@ class MainWindow(QtWidgets.QMainWindow):
                                 tip="Click on a peak: its frequency and the lines of "
                                     "Splatalogue (mm-wave) or HITRAN (FT-IR) around it")
         self.act_identify.setCheckable(True)
+        self.act_fit = act("Line profile &fit\u2026", lambda: self.open_tool(self.fit_panel),
+                           icon="fit", tip="Fit one or more line profiles (Gaussian, Lorentzian, "
+                                           "Voigt, Blackman-Harris, Doppler doublets) on the "
+                                           "selected spectrum")
         self.act_trans_abs = act("&Transmittance \u21c4 absorbance\u2026",
                                  lambda: self.manipulate(TransAbsDialog), icon="transabs",
                                  tip="Convert transmittance into absorbance (negative values "
@@ -3486,6 +3559,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = mb.addMenu("&Analyze")
         m.addAction(self.act_identify)
+        m.addAction(self.act_fit)
 
     def _build_toolbar(self):
         tb = self.addToolBar("Main")
@@ -3520,6 +3594,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addAction(self.act_trans_abs)
         tb.addWidget(self._gray_separator())
         tb.addAction(self.act_identify)
+        tb.addAction(self.act_fit)
 
     @staticmethod
     def _gray_separator():
@@ -3826,6 +3901,12 @@ class MainWindow(QtWidgets.QMainWindow):
         add_tab("Calibrate").addWidget(self.cal_panel)
         self.tool_tabs = {2: self.dup_panel, 3: self.base_panel, 4: self.sim_panel,
                           5: self.cal_panel}
+        self.fit_panel = LineFitPanel(self)
+        add_tab("Fit").addWidget(self.fit_panel)
+        self.tool_tabs[self.left_tabs.count() - 1] = self.fit_panel
+        self.left_tabs.setTabToolTip(self.left_tabs.count() - 1, "Line profile fits")
+        self.left_tabs.setTabVisible(self.left_tabs.count() - 1, False)
+        self.fit_panel._files_sig = None
         self.identify_panel = IdentifyPanel(self)      # not a tool: the plot stays the normal one
         add_tab("Identify").addWidget(self.identify_panel)
         self.identify_tab = self.left_tabs.count() - 1
@@ -4357,14 +4438,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.redraw()
 
     def open_tool(self, panel):
-        if panel in (self.base_panel, self.cal_panel) and not dependencies.installed("scipy"):
+        if panel in (self.base_panel, self.cal_panel, self.fit_panel) and \
+                not dependencies.installed("scipy"):
             QtWidgets.QMessageBox.warning(self, APP_NAME, dependencies.missing_message("scipy"))
             return
         if panel is self.sim_panel:
             if not any(f.kind == "catalog" for f in self.files):
                 QtWidgets.QMessageBox.information(self, "Simulate", "Load a catalog first.")
                 return
-        elif panel is self.cal_panel:
+        elif panel in (self.cal_panel, self.fit_panel):
             f = self.current_file()
             if f is None or f.kind in ("catalog", "simulation"):
                 QtWidgets.QMessageBox.information(self, "Calibrate",
@@ -4870,10 +4952,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.left_tabs.setCurrentIndex(self.identify_tab)
 
     def _on_mouse_press(self, event):
-        if getattr(self, "identify_mode", False) and event.button == 1 and not self.nav.mode \
-                and self.tool is None:
-            self._identify_click(event)
-            return
+        if getattr(self, "identify_mode", False) and event.button == 1 and self.tool is None:
+            self._press = (event.x, event.y)        # a click without moving picks (on release),
+            return                                  # also with the zoom / pan tool on
         if self.tool is not None or not self.shift_mode or event.button != 1 or self.nav.mode:
             return
         for artist, f in reversed(list(self._artist_files.items())):   # topmost first
@@ -4904,6 +4985,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_mouse_release(self, event):
         if self.tool is not None:
+            return
+        press, self._press = getattr(self, "_press", None), None
+        if getattr(self, "identify_mode", False) and press is not None and event.button == 1:
+            if event.x is not None and abs(event.x - press[0]) < 4 \
+                    and abs(event.y - press[1]) < 4:
+                self._identify_click(event)
             return
         d, self._drag = self._drag, None
         if d is not None:
@@ -5536,6 +5623,16 @@ class MainWindow(QtWidgets.QMainWindow):
 """ MAIN """
 
 
+def use_point_decimals():
+    """Numbers shown with a decimal point (0.05, not 0,05) whatever the
+    regional settings of the computer: Qt widgets follow the system locale
+    otherwise (French, German...: comma)."""
+    c = QtCore.QLocale.c()
+    c.setNumberOptions(qenum(QtCore.QLocale, "NumberOption", "OmitGroupSeparator")
+                       | qenum(QtCore.QLocale, "NumberOption", "RejectGroupSeparator"))
+    QtCore.QLocale.setDefault(c)
+
+
 def install_error_handler():
     """Errors in the window (a bug in a button, a file that cannot be
     handled...) are shown in a message instead of closing the program (PyQt
@@ -5568,6 +5665,7 @@ def main():
         QtWidgets.QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
         QtWidgets.QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QtWidgets.QApplication(sys.argv)
+    use_point_decimals()
     install_error_handler()
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_NAME)
