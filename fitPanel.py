@@ -18,6 +18,7 @@ label, x (display unit, sorted), y} or None, and default_save_path().
 """
 
 import html
+from decimal import Decimal, ROUND_HALF_UP
 
 import numpy as np
 import matplotlib as mpl
@@ -97,6 +98,23 @@ def fmt_pm(value, error):
         return f"{value:.6g}", ""
     digits = max(0, 1 - int(np.floor(np.log10(error))))
     return f"{value:.{digits}f}", f"{error:.{digits}f}"
+
+
+def fmt_paren(value, error):
+    """value(error) as in Pickett's programs: the error with two significant
+    digits, in units of the last digit of the value, rounded at that digit:
+    254.6143394 +/- 0.0000073 -> 254.6143394(73); 3.861 +/- 0.112 -> 3.86(11);
+    12345 +/- 140 -> 12350(14) (error in units of 10). No error: the value."""
+    if error is None or not np.isfinite(error) or error <= 0 or not np.isfinite(value):
+        return f"{value:.10g}"
+    d = int(np.floor(np.log10(error))) - 1        # decimal place of the last digit
+    digits = int(round(error / 10.0 ** d))
+    if digits >= 100:                             # 99.6 -> 100: one place up
+        d += 1
+        digits = int(round(error / 10.0 ** d))
+    q = Decimal(repr(float(value))).quantize(Decimal(1).scaleb(d), rounding=ROUND_HALF_UP)
+    text = f"{q:f}" if d < 0 else f"{int(q):d}"
+    return f"{text}({digits})"
 
 
 class FitPanel(QtWidgets.QWidget):
@@ -944,7 +962,40 @@ class FitPanel(QtWidgets.QWidget):
         lines = [f"# Line profile fit of {self.spec['label']}", f"# {self.summary_text()}",
                  "\t".join(heads)]
         lines += ["\t".join(r) for r in rows]
+        heads2, rows2 = self.paren_rows()
+        lines += ["", "# The same values as value(error): the error on the last digits "
+                      "(two significant digits; Pickett format)", "\t".join(heads2)]
+        lines += ["\t".join(r) for r in rows2]
         return "\n".join(lines) + "\n"
+
+    def paren_rows(self):
+        """(column titles, rows) of the fitted values as value(error)."""
+        r = self.result
+        model, p, err = r["model"], r["params"], r["errors"]
+        names = ["Center", "Amplitude"] + list(model.width_names)
+        if model.doublet:
+            names.append("Delta (ppm)")
+            if model.free_ratio:
+                names.append("Ratio high/low")
+        u = self.unit()
+        heads = ["#"] + [n + (f" ({u})" if n == "Center" or n.startswith("FWHM") else "")
+                         for n in names] + ["SNR"]
+        rows = []
+        order = np.argsort([model.value(p, (i, "Center")) for i in range(model.n)])
+        for k, i in enumerate(order):
+            row = [str(k + 1)]
+            for n in names:
+                key = ("shared", n) if (model.same and n not in ("Center", "Amplitude",
+                                                                  "Ratio high/low")) else (i, n)
+                if key in model.names:
+                    j = model.names.index(key)
+                    row.append(fmt_paren(p[j], err[j]))
+                else:                            # Doppler width: fixed
+                    row.append(f"{model.doppler * abs(model.value(p, (i, 'Center'))):.6g}")
+            snr = self.line_snr(i)
+            row.append(f"{snr:.0f}" if np.isfinite(snr) else "")
+            rows.append(row)
+        return heads, rows
 
     def copy_results(self):
         text = self.results_text()
