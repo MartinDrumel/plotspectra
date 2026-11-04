@@ -1085,9 +1085,16 @@ class FitPanel(QtWidgets.QWidget):
                 if nav is not None:
                     nav.update()           # forget the views of the previous plots
             ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+            # opening: the region shown in the main plot (the points drawn come
+            # from it, else a long spectrum would be thinned over its full range)
+            start, self._start_xlim = getattr(self, "_start_xlim", None), None
             if self.spec is not None:
                 x, y = self.spec["x"], self.spec["y"]
-                lo, hi = view[0] if view else (x[0], x[-1])
+                if view is None and start is not None:
+                    inside = (x >= start[0]) & (x <= start[1])
+                    if inside.sum() < 2 or (start[0] <= x[0] and start[1] >= x[-1]):
+                        start = None
+                lo, hi = view[0] if view else start if start else (x[0], x[-1])
                 m = (x >= min(lo, hi) - abs(hi - lo)) & (x <= max(lo, hi) + abs(hi - lo))
                 if m.sum() < 2:
                     m = np.ones(x.size, dtype=bool)
@@ -1126,15 +1133,12 @@ class FitPanel(QtWidgets.QWidget):
             for a in (ax, bx):
                 a.ticklabel_format(axis="x", useOffset=False, style="plain")
                 a.fmt_xdata = lambda v: f"{v:.10g}"
-            start, self._start_xlim = getattr(self, "_start_xlim", None), None
             if view is None and start is not None and self.spec is not None:
-                x, y = self.spec["x"], self.spec["y"]
                 inside = (x >= start[0]) & (x <= start[1])
-                if inside.sum() >= 2 and (start[0] > x[0] or start[1] < x[-1]):
-                    ax.set_xlim(start)
-                    lo_y, hi_y = float(np.nanmin(y[inside])), float(np.nanmax(y[inside]))
-                    pad = 0.05 * (hi_y - lo_y or 1.0)
-                    ax.set_ylim(lo_y - pad, hi_y + pad)
+                ax.set_xlim(start)
+                lo_y, hi_y = float(np.nanmin(y[inside])), float(np.nanmax(y[inside]))
+                pad = 0.05 * (hi_y - lo_y or 1.0)
+                ax.set_ylim(lo_y - pad, hi_y + pad)
             if view is not None:
                 ax.set_xlim(view[0])
                 ax.set_ylim(view[1])
