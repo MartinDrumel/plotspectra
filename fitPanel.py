@@ -831,7 +831,7 @@ class FitPanel(QtWidgets.QWidget):
                     c = model.value(p, (i, "Center"))
                     row += [f"{model.doppler * abs(c):.6g}", "Doppler"]
             snr = self.line_snr(i)
-            row.append(f"{snr:.0f}" if np.isfinite(snr) else "")
+            row.append(f"{snr:.1f}" if np.isfinite(snr) else "")
             rows.append(row)
         return heads, rows
 
@@ -993,7 +993,7 @@ class FitPanel(QtWidgets.QWidget):
                 else:                            # Doppler width: fixed
                     row.append(f"{model.doppler * abs(model.value(p, (i, 'Center'))):.6g}")
             snr = self.line_snr(i)
-            row.append(f"{snr:.0f}" if np.isfinite(snr) else "")
+            row.append(f"{snr:.1f}" if np.isfinite(snr) else "")
             rows.append(row)
         return heads, rows
 
