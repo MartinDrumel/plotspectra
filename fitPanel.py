@@ -334,8 +334,9 @@ class FitPanel(QtWidgets.QWidget):
         lay.addWidget(g)
 
         # results: shown below the plots by the host (set_below_plot), plots : results = 3 : 1
-        g = QtWidgets.QGroupBox("Results")
+        g = QtWidgets.QWidget()          # (no title: the table speaks for itself)
         gl = QtWidgets.QHBoxLayout(g)
+        gl.setContentsMargins(0, 4, 0, 0)
         self.table = QtWidgets.QTableWidget(0, 0)
         self.table.verticalHeader().setVisible(False)
         self.table.setMinimumHeight(60)
@@ -812,7 +813,7 @@ class FitPanel(QtWidgets.QWidget):
                     c = model.value(p, (i, "Center"))
                     row += [f"{model.doppler * abs(c):.6g}", "Doppler"]
             snr = self.line_snr(i)
-            row.append(f"{snr:.3g}" if np.isfinite(snr) else "")
+            row.append(f"{snr:.0f}" if np.isfinite(snr) else "")
             rows.append(row)
         return heads, rows
 
