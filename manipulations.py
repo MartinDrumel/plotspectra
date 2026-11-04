@@ -200,6 +200,66 @@ def cut(trace, lo, hi, keep_inside=True):
     return trace.x[keep], {n: v[keep] for n, v in trace.ch.items()}
 
 
+SMOOTH_METHODS = {"mean": "moving average",
+                  "savgol": "Savitzky-Golay (2nd order: keeps the line heights better)"}
+
+
+def smooth(trace, points, method="mean"):
+    """Smooth every channel over `points` consecutive points (odd; the
+    trace is in increasing frequency order). Moving average, or
+    Savitzky-Golay of order 2 (needs scipy). The ends use the points
+    available."""
+    n = int(points)
+    if n < 1:
+        raise ValueError("The number of points must be at least 1.")
+    n += 1 - n % 2                         # odd: centered on each point
+    out = {}
+    for name, y in trace.ch.items():
+        y = np.asarray(y, dtype=float)
+        if n == 1 or y.size < 3:
+            out[name] = y.copy()
+            continue
+        m = min(n, y.size if y.size % 2 else y.size - 1)
+        if method == "savgol" and m > 3:
+            try:
+                from scipy.signal import savgol_filter
+            except ImportError:
+                raise ValueError("Savitzky-Golay smoothing needs scipy "
+                                 "(pip install scipy).") from None
+            out[name] = savgol_filter(y, m, 2, mode="interp")
+        else:
+            k = np.ones(m)
+            ok = np.isfinite(y)
+            num = np.convolve(np.where(ok, y, 0.0), k, mode="same")
+            den = np.convolve(ok.astype(float), k, mode="same")
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out[name] = np.where(den > 0, num / den, np.nan)
+    return trace.x.copy(), out
+
+
+def resample(trace, points):
+    """Fewer points: each group of `points` consecutive points (in increasing
+    frequency order) becomes one point at the average of their frequencies and
+    of their intensities (NaN ignored); the last group may be smaller."""
+    n = int(points)
+    if n < 1:
+        raise ValueError("The number of points must be at least 1.")
+    if n == 1:
+        return trace.x.copy(), {k: v.copy() for k, v in trace.ch.items()}
+    starts = np.arange(0, trace.x.size, n)
+    counts = np.diff(np.append(starts, trace.x.size))
+    x = np.add.reduceat(trace.x, starts) / counts
+    out = {}
+    for name, y in trace.ch.items():
+        y = np.asarray(y, dtype=float)
+        ok = np.isfinite(y)
+        num = np.add.reduceat(np.where(ok, y, 0.0), starts)
+        den = np.add.reduceat(ok.astype(float), starts)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[name] = np.where(den > 0, num / den, np.nan)
+    return x, out
+
+
 def straight_line(trace, lo, hi):
     """Replace the points strictly between lo and hi (MHz) by a straight line
     joining the last point at or before lo and the first point at or after hi."""

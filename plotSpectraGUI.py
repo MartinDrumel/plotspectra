@@ -16,6 +16,7 @@ import json
 import shutil
 import re
 import threading
+import weakref
 
 # the other modules of PlotSpectra live next to this script: importable from anywhere
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -416,6 +417,10 @@ def is_dfg(path, max_lines=60):
 COLUMN_FREQ_UNIT = {"cm^-1": "cm-1", "cm-1": "cm-1", "1/cm": "cm-1", "Hz": "Hz", "kHz": "kHz",
                     "MHz": "MHz", "GHz": "GHz", "THz": "THz",
                     "um": "\u00b5m", "\u00b5m": "\u00b5m", "micron": "\u00b5m"}
+# X columns named as a frequency but without a unit ("freq"): a frequency
+# in the unit chosen for the file (cm-1 by default for DFG files)
+FREQ_COLUMN_NAME = re.compile(r"^\s*(freq(uency|uencies)?|wave\s*numbers?|wn|nu|\u03bd|"
+                              r"diff(erence)?\s*freq(uency)?)\s*$", re.IGNORECASE)
 KNOWN_UNITS = {"V", "mV", "\u00b5V", "uV", "nV", "W", "mW", "\u00b5W", "nW", "A", "mA", "s",
                "ms", "K", "C", "\u00b0C", "Hz", "kHz", "MHz", "GHz", "THz", "dB", "dBm",
                "cm-1", "cm^-1", "um", "\u00b5m", "deg"}
@@ -553,7 +558,9 @@ read_dfg = read_named_columns
 
 
 def is_freq_column(col):
-    return COLUMN_FREQ_UNIT.get(col[2]) is not None
+    """A frequency unit, or a frequency name without a unit ("freq")."""
+    return COLUMN_FREQ_UNIT.get(col[2]) is not None or \
+        (not col[2] and bool(FREQ_COLUMN_NAME.match(col[1] or "")))
 
 
 def default_columns(columns):
@@ -570,6 +577,10 @@ def default_columns(columns):
     ycol = next((c[0] for c in rest if re.search(r"(^|[\s_])x$", low(c))), None) or \
         next((c[0] for c in rest if c[2] in ("V", "mV", "\u00b5V", "uV", "nV")), None) or \
         next((c[0] for c in rest if c[2] and c[2] not in ("\u00b0C", "C", "K", "s", "ms")
+              and not is_freq_column(c)), None) or \
+        next((c[0] for c in rest if re.search(r"signal|intens|absorb|transm|power|amp", low(c))),
+             None) or \
+        next((c[0] for c in rest if not re.search(r"time|temp|^t$", low(c))
               and not is_freq_column(c)), None) or \
         (rest[0][0] if rest else keys[0])
     return xcol, ycol
@@ -861,6 +872,7 @@ class DataFile:
         self.path = os.path.abspath(path)
         self.kind = kind
         self.unit = unit
+        self.given_unit = unit    # unit of X columns named as frequencies without a unit
         self.label = label or os.path.basename(path)
         self.color = color or COLORS[0]
         self.visible = visible
@@ -902,9 +914,12 @@ class DataFile:
                 diffs = [c[0] for c in self.columns if c[1].lower().startswith("diff")]
                 self.xcol = next((c[0] for c in self.columns if c[1].lower().startswith("diff")
                                   and COLUMN_FREQ_UNIT.get(c[2]) == "cm-1"),
-                                 diffs[0] if diffs else keys[0])
+                                 diffs[0] if diffs else
+                                 next((c[0] for c in self.columns if is_freq_column(c)),
+                                      keys[0]))
             if self.ycol not in keys:   # default: the lock-in X projection
-                self.ycol = next((c[0] for c in self.columns if c[1] == "X"), keys[-1])
+                self.ycol = next((c[0] for c in self.columns if c[1] == "X"), None) or \
+                    default_columns(self.columns)[1]
             self.set_columns(self.xcol, self.ycol)
             freq, inten = self.freq, self.intensity
         elif self.kind == "spectrum" and not is_lockin_file(self.path) and (
@@ -957,7 +972,11 @@ class DataFile:
         x, y = self.column(xcol)[3], self.column(ycol)[3]
         ok = np.isfinite(x) & np.isfinite(y)
         self.freq, self.intensity = (x, y) if ok.all() else (x[ok], y[ok])
-        unit = COLUMN_FREQ_UNIT.get(self.column(xcol)[2])
+        _k, name, cunit = self.column(xcol)[:3]
+        unit = COLUMN_FREQ_UNIT.get(cunit)
+        if unit is None and not cunit and FREQ_COLUMN_NAME.match(name or ""):
+            unit = self.given_unit if self.given_unit in UNITS else KIND_UNIT.get(self.kind,
+                                                                                    "MHz")
         self.xraw = unit is None
         self.unit = unit or DataFile.raw_unit
 
@@ -1121,6 +1140,15 @@ def make_icon(name, color):
         pen.setWidth(5)
         p.setPen(pen)
         wave(8, 56, 32, 7)
+    elif name == "smooth":
+        thin = QtGui.QColor(color)
+        thin.setAlpha(120)
+        p.setPen(QtGui.QPen(thin, 2))
+        polyline(*[(6 + 4 * i, 32 + (9 if i % 2 else -9) * (1 if i % 3 else 0.5)
+                    - 12 * np.sin(np.pi * i / 6)) for i in range(13)])
+        pen.setWidth(5)
+        p.setPen(pen)
+        polyline(*[(6 + i, 32 - 12 * np.sin(np.pi * i / 24)) for i in range(0, 49, 2)])
     elif name == "concat":
         pen.setWidth(3)
         p.setPen(pen)
@@ -1412,6 +1440,13 @@ class LoadOptionsDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
 
         top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("Type for all files:"))
+        self.all_kind = QtWidgets.QComboBox()
+        self.all_kind.addItems(["(per file)"] + [KIND_LABEL[k] for k in CHOICE_KINDS])
+        self.all_kind.setToolTip("Give all the files this type (e.g. DFG), with its default unit")
+        self.all_kind.currentIndexChanged.connect(self._set_all_kinds)
+        top.addWidget(self.all_kind)
+        top.addSpacing(16)
         top.addWidget(QtWidgets.QLabel("Frequency unit for all files:"))
         self.all_unit = QtWidgets.QComboBox()
         self.all_unit.addItems(["(per file)"] + UNITS)
@@ -1471,6 +1506,11 @@ class LoadOptionsDialog(QtWidgets.QDialog):
     def _kind_changed(self, path, kind, unit_box):
         if self.all_unit.currentText() not in UNITS:
             unit_box.setCurrentText(default_unit(path, kind))
+
+    def _set_all_kinds(self, index):
+        if index > 0:          # (the unit of each file follows its type)
+            for box in self.kind_boxes:
+                box.setCurrentIndex(index - 1)
 
     def _set_all_units(self, unit):
         if unit in UNITS:
@@ -2690,6 +2730,137 @@ class LineDialog(SingleFileDialog):
         return f"Straight line between {lo:.6f} and {hi:.6f} MHz"
 
 
+def is_sorted_x(f):
+    """The X values of the file are in increasing order (DFG scans often are not)."""
+    x = np.asarray(f.freq, dtype=float)
+    x = x[np.isfinite(x)]
+    return x.size < 2 or bool(np.all(np.diff(x) >= 0) or np.all(np.diff(x) <= 0))
+
+
+class SmoothDialog(ManipulateDialog):
+    """Smooth each selected file over several points, or resample it with
+    fewer points (in increasing frequency order). The result is a new file
+    named after the operation (also when the file was already processed)."""
+
+    prefix = "smooth"
+    single_output = False
+
+    def __init__(self, main):
+        super().__init__(main, "Smooth / resample")
+        self.mode = QtWidgets.QComboBox()
+        self.mode.addItem("Smooth (keep all the points)", "smooth")
+        self.mode.addItem("Resample (fewer points)", "resample")
+        self.mode.setToolTip("Smooth: each point is replaced by the average around it. "
+                             "Resample: each group of consecutive points becomes one point, "
+                             "at their average frequency and intensity.")
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.controls.addRow("Operation:", self.mode)
+        self.points = QtWidgets.QSpinBox()
+        self.points.setRange(1, 100001)
+        self.points.setValue(5)
+        self.points.setSuffix(" points")
+        self.points.setKeyboardTracking(False)
+        self.points.valueChanged.connect(lambda _v: self.update_preview())
+        self.points_label = QtWidgets.QLabel("Smooth over:")
+        self.controls.addRow(self.points_label, self.points)
+        self.method = QtWidgets.QComboBox()
+        for key, text in M.SMOOTH_METHODS.items():
+            self.method.addItem(text, key)
+        self.method.currentIndexChanged.connect(lambda _i: self.update_preview())
+        self.method_label = QtWidgets.QLabel("Method:")
+        self.controls.addRow(self.method_label, self.method)
+        note = QtWidgets.QLabel("The points are first put in increasing frequency order "
+                                "(DFG scans are often not).")
+        note.setWordWrap(True)
+        note.setEnabled(False)
+        self.controls.addRow(note)
+        self.default_file(*range_to_mhz(*self.main.current_xlim(), self.main.display_unit))
+        self._mode_changed(refresh=False)
+        self._finish()
+
+    def _mode_changed(self, _i=None, refresh=True):
+        resample = self.mode.currentData() == "resample"
+        self.prefix = "resample" if resample else "smooth"
+        self.points_label.setText("Points per new point:" if resample else "Smooth over:")
+        self.points.setSingleStep(1 if resample else 2)
+        self.points.setToolTip(
+            "Each group of this many consecutive points becomes one point (average frequency "
+            "and intensity): this many times fewer points" if resample else
+            "Number of consecutive points averaged around each point (odd: an even number is "
+            "rounded up). 1: no smoothing (only the reordering).")
+        for w in (self.method, self.method_label):
+            w.setVisible(not resample)
+        if refresh:
+            self.update_preview()
+
+    def file_result(self, f, x, ch, description):
+        """Always a new file <name>_smooth / <name>_resample (its name tells what
+        was done), with the history of the original."""
+        base, history = M.header_lines(f.path)
+        line = f"{M.HISTORY} {description} ({M.stamp()}) on {os.path.basename(f.path)}"
+        stem, ext = os.path.splitext(os.path.basename(f.path))
+        return (f, x, ch, base + history + [line],
+                os.path.join(processed_dir(f.path), f"{stem}_{self.prefix}{ext or '.txt'}"))
+
+    def compute(self):
+        files = self.selected()
+        if not files:
+            raise ValueError("Select at least one file.")
+        n = self.points.value()
+        resample = self.mode.currentData() == "resample"
+        out, sizes = [], []
+        for f in files:
+            moved = "" if is_sorted_x(f) else " (points reordered by increasing frequency)"
+            if resample:
+                x, ch = M.resample(trace_of(f), n)
+                desc = f"Resampled: average of each {n} consecutive points{moved}"
+                sizes.append(f"{f.freq.size} \u2192 {x.size} points")
+            else:
+                n += 1 - n % 2
+                method = self.method.currentData()
+                x, ch = M.smooth(trace_of(f), n, method)
+                desc = (f"Smoothed: {M.SMOOTH_METHODS[method].split(' (')[0]} over {n} points"
+                        f"{moved}" if n > 1 else "Reordered by increasing frequency")
+            out.append(self.file_result(f, x, ch, desc))
+        unsorted = [f.label for f in files if not is_sorted_x(f)]
+        self.info = f"{len(files)} file(s)" + (": " + ", ".join(sizes) if sizes else "") + \
+            (("; reordered by increasing frequency: " + ", ".join(unsorted)) if unsorted else "")
+        return out
+
+
+class SortDialog(ManipulateDialog):
+    """Put the points of each selected file in increasing frequency order."""
+
+    prefix = "sorted"
+    single_output = False
+
+    def __init__(self, main, files=None):
+        super().__init__(main, "Reorder by increasing frequency")
+        note = QtWidgets.QLabel("The points are written in increasing frequency order "
+                                "(X and the plotted intensity).")
+        note.setWordWrap(True)
+        note.setEnabled(False)
+        self.controls.addRow(note)
+        wanted = files if files is not None else [f for f in self.candidates
+                                                  if not is_sorted_x(f)]
+        checked = qenum(Qt, "CheckState", "Checked")
+        unchecked = qenum(Qt, "CheckState", "Unchecked")
+        for row, f in enumerate(self.candidates):
+            self.table.item(row, 0).setCheckState(checked if f in wanted else unchecked)
+        self._finish()
+
+    def compute(self):
+        files = self.selected()
+        if not files:
+            raise ValueError("Select at least one file.")
+        out = []
+        for f in files:
+            t = trace_of(f)
+            out.append(self.file_result(f, t.x, t.ch, "Reordered by increasing frequency"))
+        self.info = f"{len(files)} file(s)."
+        return out
+
+
 def main_series(f):
     """The one intensity of a file used by the calculator: the displayed one
     (first displayed intensity for AM/FM). Returns (y, unit, name)."""
@@ -3098,6 +3269,16 @@ class LineFitPanel(FitPanel):
         stem = os.path.splitext(os.path.basename(self.file.path))[0]
         return os.path.join(processed_dir(self.file.path), f"{stem}_fit.txt")
 
+    def default_fm(self):
+        """DFG scans (and files made from them: reordered, smoothed...): no FM
+        deviation in the header, 0.01 cm-1 to start."""
+        def from_dfg(f, depth=0):
+            return f.kind == "dfg" or (depth < 20 and any(from_dfg(g, depth + 1)
+                                                           for g in f.sources))
+        if self.file is not None and from_dfg(self.file):
+            return (0.01, 2)
+        return None
+
     def header_harmonic(self):
         """AM/FM files: 'Harmonic mode : 2F' (first lock-in, channels X1 Y1) or
         'Harmonic mode 2 : 1F' (second demodulation, X2 Y2) -> 2 or 1."""
@@ -3454,6 +3635,12 @@ class MainWindow(QtWidgets.QMainWindow):
                              tip="Plot units: MHz \u2192 GHz \u2192 THz \u2192 cm-1 \u2192 \u00b5m")
         self.act_average = act("&Average\u2026", lambda: self.manipulate(AverageDialog),
                                icon="average", tip="Average spectra (weighted or not)")
+        self.act_smooth = act("&Smooth / resample\u2026", lambda: self.manipulate(SmoothDialog),
+                              icon="smooth", tip="Smooth spectra over several points, or "
+                              "resample them with fewer points")
+        self.act_sort = act("&Reorder by increasing frequency\u2026",
+                            lambda: self.manipulate(SortDialog),
+                            tip="Put the points in increasing frequency order (DFG scans)")
         self.act_concat = act("&Concatenate\u2026", lambda: self.manipulate(ConcatenateDialog),
                               icon="concat", tip="Concatenate spectral portions")
         self.act_cut = act("C&ut\u2026", lambda: self.manipulate(CutDialog),
@@ -3560,7 +3747,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction(self.act_undo)
         m.addAction(self.act_redo)
         m.addSeparator()
-        for a in (self.act_average, self.act_concat, self.act_cut, self.act_line):
+        for a in (self.act_average, self.act_smooth, self.act_concat, self.act_cut,
+                  self.act_line, self.act_sort):
             m.addAction(a)
         m.addSeparator()
         for a in (self.act_calc, self.act_dupl, self.act_base):
@@ -3598,7 +3786,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addAction(self.act_shift)
         tb.addAction(self.act_reset_view)
         tb.addWidget(self._gray_separator())
-        for a in (self.act_average, self.act_concat, self.act_cut, self.act_line):
+        for a in (self.act_average, self.act_smooth, self.act_concat, self.act_cut, self.act_line):
             tb.addAction(a)
         tb.addWidget(self._gray_separator())
         for a in (self.act_calc, self.act_dupl, self.act_base):
@@ -4268,11 +4456,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         old, old_unit = f.kind, f.unit
         f.kind = ftir_kind(f.path) if new == "ftir" else new
-        f.unit = default_unit(f.path, f.kind)
+        f.unit = f.given_unit = default_unit(f.path, f.kind)
         try:
             f.load()
         except Exception as e:  # noqa: BLE001
             f.kind, f.unit = old, old_unit
+            f.given_unit = old_unit
             QtWidgets.QMessageBox.warning(self, "Read error",
                                           f"Cannot read {f.path} as {KIND_LABEL[new]}:\n{e}")
         self._refresh_list(select=self.current_file())
@@ -4368,6 +4557,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f = self.current_file()
         if f is not None:
             f.unit = unit
+            f.given_unit = unit
             self._refresh_list(select=self.current_file())
             self.schedule_redraw()
 
@@ -4832,6 +5022,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.tool.draw(rescale=True)
             except TypeError:                   # panels that always draw everything
                 self.tool.draw()
+            self.nav.push_current()     # (previous goes back to the zoomed view)
             self.canvas.draw_idle()
             return
         self.rescale()
@@ -5152,17 +5343,57 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.tool.draw()
             return
         self._cancel_span()
+        old_axes = list(self.figure.axes)
+        old_space = getattr(self, "_nav_space", None)
+        stack = getattr(self.nav, "_nav_stack", None)    # (fig.clear() empties it)
+        saved = ([dict(e) for e in stack._elements], stack._pos) \
+            if stack is not None and hasattr(stack, "_elements") else None
         self._rendering = True
         try:
             self._axes, self._assignments = self.render(self.figure)
         finally:
             self._rendering = False
+        self._nav_space = (self.display_unit, len(self.figure.axes))
+        self._carry_nav_history(old_axes, old_space == self._nav_space, saved)
         if self._axes:
             self._axes[0].callbacks.connect("xlim_changed", self._on_xlim_changed)
             self._set_range_spins(*self.current_xlim())
         self._update_range_labels()
         self._rendered_xrange = self.xrange_mhz
         self.canvas.draw_idle()
+
+    def _carry_nav_history(self, old_axes, same_space, saved):
+        """The plot was drawn again (new axes; fig.clear() also empties the
+        toolbar's history): the views stored for previous / next are put back
+        on the new axes when the layout and the unit are the same, otherwise
+        forgotten (they would act on axes that are no longer shown)."""
+        stack = getattr(self.nav, "_nav_stack", None)
+        new_axes = list(self.figure.axes)
+        if stack is None or not saved or not saved[0]:
+            return
+        if not same_space or len(old_axes) != len(new_axes):
+            self.nav.update()
+            return
+        where = {old: new for old, new in zip(old_axes, new_axes)}
+        try:
+            elements = []
+            for views in saved[0]:
+                moved = {}
+                for ax, (view, _pos) in views.items():
+                    nax = where.get(ax)
+                    if nax is not None:
+                        moved[nax] = (view, (nax.get_position(True).frozen(),
+                                             nax.get_position().frozen()))
+                if moved:
+                    elements.append(weakref.WeakKeyDictionary(moved))
+            if len(elements) != len(saved[0]):
+                self.nav.update()
+                return
+            stack._elements[:] = elements
+            stack._pos = saved[1]
+            self.nav.set_history_buttons()
+        except (AttributeError, TypeError, ValueError):
+            self.nav.update()
 
     def render(self, fig):
         """Draw the current state into `fig`.
@@ -5440,6 +5671,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.redraw()
         if errors:
             QtWidgets.QMessageBox.warning(self, "Some files could not be read", "\n".join(errors))
+        self.propose_sorting(self.files[first_new:])
+
+    def propose_sorting(self, files):
+        """DFG scans whose points are not in increasing frequency order: offer
+        to reorder them (Manipulate › Reorder by increasing frequency)."""
+        unsorted = [f for f in files if f.kind == "dfg" and f.freq.size and not is_sorted_x(f)]
+        if not unsorted:
+            return
+        names = "\n".join(f.label for f in unsorted[:12]) + \
+            (f"\n\u2026 and {len(unsorted) - 12} more" if len(unsorted) > 12 else "")
+        answer = QtWidgets.QMessageBox.question(
+            self, "Reorder DFG scans",
+            f"{len(unsorted)} DFG scan(s) are not in increasing frequency order:\n\n{names}"
+            f"\n\nReorder them? (The reordered files are saved in the {PROCESSED_DIR} "
+            "subfolder; the originals are kept.)")
+        if answer == qenum(QtWidgets.QMessageBox, "StandardButton", "Yes"):
+            dlg = SortDialog(self, unsorted)
+            if dialog_accepted(dlg):
+                self.commit(dlg)
 
     # ------------------------------------------------------------- projects
     def project_dict(self):
@@ -5678,6 +5928,8 @@ def install_error_handler():
 
 
 def main():
+    # harmless Qt Wayland messages about the keyboard focus of text fields
+    QtCore.QLoggingCategory.setFilterRules("qt.qpa.wayland.textinput=false")
     if QtCore.qVersion().startswith("5"):
         QtWidgets.QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
         QtWidgets.QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)

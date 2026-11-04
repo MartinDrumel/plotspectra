@@ -42,7 +42,9 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   catalogs (`.cat`, `.mrg`, HITRAN `.par`).
 - **Display**: overlap or stack, stack per file type, normalization, units,
   zoom on a range; figures saved as PNG/PDF; projects saved as JSON.
-- **Manipulate**: average, concatenate, cut, straight line, calculator
+- **Manipulate**: average, smooth (moving average or Savitzky-Golay) or
+  resample with fewer points, concatenate, cut, straight line, reorder by
+  increasing frequency (proposed when DFG scans are loaded), calculator
   (files on different grids are interpolated onto the one with the most
   points), duplicate cleaning, baseline correction, simulation of a catalog
   spectrum, frequency calibration (with a function, or against reference lines:
@@ -60,9 +62,13 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   around it from Splatalogue (millimeter-wave spectra) or HITRAN (FT-IR), queried
   online (an internet connection is needed; no account). Line profile fit:
   Gaussian, Lorentzian, Voigt, Blackman-Harris or Doppler doublets, as normal,
-  first or second derivative traces (with the FM deviation of the source, read
-  from the file header or typed, for frequency-modulated spectra); click on the
-  peaks to fit them; results, fit trace and residuals saved in `Processed/`.
+  first or second derivative traces; frequency modulation: none (pure profile
+  derivative), FM deviation fixed (read from the file header or typed) or
+  fitted; Gaussian width optionally fixed to the Doppler width (mass and
+  temperature of the molecule); all lines in the same direction (close
+  doublets). Click on the peaks to fit them (each line can be removed from the
+  table); results, fit trace, residuals and individual lines saved in
+  `Processed/`.
 
 ## Calibration references
 

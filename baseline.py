@@ -32,7 +32,7 @@ try:
 except ImportError:          # reported when the correction is used
     signal = None
 
-MAX_OUTLIER_PASSES = 3
+MAX_OUTLIER_PASSES = 30         # until no new outlier (strong lines need several passes)
 SLICE_PASSES = 4
 DEFAULT_WIDTH_CM = 0.05         # profile #1 of FT-IR spectra (cm-1)
 COARSE_FACTOR = 10              # first guess on slices this many times wider
@@ -128,12 +128,17 @@ def compute_baseline(x, y, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEF
         if threshold is None:
             threshold = outlier * (np.median(np.abs(corr - med)) or 1e-12)
         mask = np.abs(corr - med) > threshold
-        if not np.any(mask):
+        if not np.any(mask & ~flagged):
             break
+        # all the points flagged so far are bridged from the original data:
+        # each pass removes more of the strong lines (their edges)
         flagged |= mask
-        work = _interp_outlier_blocks(x, work, mask)
+        work = _interp_outlier_blocks(x, y, flagged)
+    idx = np.where(flagged)[0]
+    widest = max((b.size for b in np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)),
+                 default=0) if idx.size else 0
     return signal.savgol_filter(work, win, poly), work, \
-        {"window": win, "poly": poly, "outliers": int(flagged.sum())}
+        {"window": win, "poly": poly, "outliers": int(flagged.sum()), "widest": int(widest)}
 
 
 def _spline(nx, ny, x, max_gap=None):
@@ -510,5 +515,6 @@ def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAU
         if name == plot:
             preview = {"x": xf[keep], "raw": yf[keep], "clean": clean[keep], "used": None,
                        "baseline": base[keep], "baseline2": None,
-                       "corrected": (yf - base)[keep], "outliers": info["outliers"]}
+                       "corrected": (yf - base)[keep], "outliers": info["outliers"],
+                       "widest": info.get("widest", 0), "window": info.get("window", 0)}
     return x[mask], out, preview

@@ -93,11 +93,27 @@ PROFILES = {          # key: (label, base shape, doublet)
     "dlorentz": ("Doppler doublet, Lorentzian", "lorentz", True),
     "dbh": ("Doppler doublet, Blackman-Harris", "bh", True),
 }
+# Doppler FWHM = DOPPLER_K x center x sqrt(T / M) (M in u, T in K):
+# sqrt(8 k ln2 / (u c^2)) = 7.1623e-7
+DOPPLER_K = 7.16229e-7
+GAUSS_WIDTH = {"gauss": "FWHM", "voigt": "FWHM G"}    # width fixed to the Doppler value
+
+
+def doppler_factor(mass_u, temperature_k):
+    """Doppler FWHM / center for a molecule of mass_u (u) at temperature_k (K)."""
+    return DOPPLER_K * np.sqrt(float(temperature_k) / float(mass_u))
+
+
 DERIVATIVES = {0: "normal", 1: "first derivative", 2: "second derivative"}
 START_DELTA_PPM = 2.75         # starting relative splitting of the doublets (ppm)
 MAX_DELTA_FACTOR = 5           # splitting between 0 and this x the starting value
 RATIO_BOUNDS = (0.1, 10.0)
 CENTER_WINDOW = 0.5
+# lines computed over +/- this x their largest width (+ the FM deviation)
+LINE_REACH = {"gauss": 10.0, "bh": 40.0, "lorentz": 200.0, "voigt": 200.0}
+FULL_NFEV = 2000         # evaluations of a fit
+SCAN_NFEV = 150          # ... of each start of a fitted FM deviation (the best is refined)
+_MAX_NFEV = FULL_NFEV
 LOCAL_WINDOW = 2.5       # data fitted: +/- LOCAL_WINDOW x FWHM around each line
 FM_NAME = "FM deviation"            # centers within +/- this x the starting FWHM of the click
 
@@ -110,13 +126,23 @@ def _harmonic(func, n, x, x0, widths, fm):
     a large one broadens the trace and moves its lobes apart. Second harmonic
     negated (a line pointing up is positive, as for the -d2 trace)."""
     wmin = min(w for w in widths if w > 0) if any(w > 0 for w in widths) else fm
-    k = int(min(max(32, 24 * fm / max(wmin, 1e-300)), 1024))   # samples of the period
-    t = (np.arange(k) + 0.5) * (2 * np.pi / k)
+    # samples of the period: steps of fm * 2 pi / k below a quarter of the width
+    # (up to fm = 10 x the width; beyond, the lines are washed out anyway)
+    k = int(min(max(32, 26 * fm / max(wmin, 1e-300)), 256))
+    # cos t is symmetric about pi: the midpoints of [0, pi] only (Gauss-Chebyshev
+    # quadrature, same accuracy with half the samples), all at once
+    k = max(16, k // 2)
+    t = (np.arange(k) + 0.5) * (np.pi / k)
     x = np.asarray(x, dtype=float)
-    out = np.zeros_like(x)
-    for tt in t:
-        out += func(x + fm * np.cos(tt), x0, *widths) * np.cos(n * tt)
-    out *= 2.0 / k
+    shape = x.shape
+    x = x.ravel()
+    weights = np.cos(n * t) * (2.0 / k)
+    out = np.empty_like(x)
+    step = max(1, 2_000_000 // k)          # (memory: chunks of the X points)
+    for i in range(0, x.size, step):
+        xi = x[i:i + step]
+        out[i:i + step] = func(xi[:, None] + fm * np.cos(t)[None, :], x0, *widths) @ weights
+    out = out.reshape(shape)
     return -out if n == 2 else out
 
 
@@ -155,9 +181,15 @@ def _norm(base, derivative, widths, fm=0.0):
         if len(_NORMS) > 20000:
             _NORMS.clear()
         if key not in _NORMS:
-            u = np.linspace(-(6 + r), 6 + r, 6001)
-            _NORMS[key] = float(np.max(np.abs(_shape(base, derivative, u, 0.0, shape, r)))) \
-                or 1.0
+            # the largest |value|: a coarse grid, then twice finer around its maximum
+            u = np.linspace(-(4 + 1.2 * r), 4 + 1.2 * r, 241)
+            for _ in range(3):
+                v = np.abs(_shape(base, derivative, u, 0.0, shape, r))
+                j = int(np.argmax(v))
+                h = u[1] - u[0]
+                best = float(v[j])
+                u = np.linspace(u[j] - h, u[j] + h, 41)
+            _NORMS[key] = best or 1.0
         return _NORMS[key]
     key = (base, derivative, shape)
     if key not in _NORMS:
@@ -185,11 +217,15 @@ class Model:
     widths (shared ones once), [delta (shared or per peak)], [ratio]."""
 
     def __init__(self, profile, derivative, n_peaks, same_width=False, baseline="none",
-                 free_ratio=False, fm=0.0, fit_fm=False):
+                 free_ratio=False, fm=0.0, fit_fm=False, doppler=None):
         self.profile, self.derivative, self.n = profile, derivative, n_peaks
         self.base = PROFILES[profile][1]
         self.doublet = PROFILES[profile][2]
         self.width_names = BASE[self.base][1]
+        # doppler: the Gaussian FWHM is fixed to doppler x |center| (not fitted)
+        self.doppler = doppler if doppler and self.base in GAUSS_WIDTH else None
+        self.fixed_width = GAUSS_WIDTH[self.base] if self.doppler else None
+        free = [w for w in self.width_names if w != self.fixed_width]
         self.same, self.baseline, self.free_ratio = same_width, baseline, free_ratio
         self.fm = float(fm or 0.0) if derivative else 0.0
         self.fit_fm = bool(fit_fm) and derivative in (1, 2)
@@ -199,13 +235,13 @@ class Model:
         if self.fit_fm:
             self.names.append(("shared", FM_NAME))
         if same_width:
-            self.names += [("shared", w) for w in self.width_names]
+            self.names += [("shared", w) for w in free]
             if self.doublet:
                 self.names.append(("shared", "Delta (ppm)"))
         for i in range(n_peaks):
             self.names += [(i, "Center"), (i, "Amplitude")]
             if not same_width:
-                self.names += [(i, w) for w in self.width_names]
+                self.names += [(i, w) for w in free]
                 if self.doublet:
                     self.names.append((i, "Delta (ppm)"))
             if self.doublet and free_ratio:
@@ -216,6 +252,8 @@ class Model:
 
     def peak_params(self, p, i):
         def get(name):
+            if name == self.fixed_width:
+                return self.doppler * abs(self.value(p, (i, "Center")))
             key = ("shared", name) if self.same and name != "Ratio high/low" else (i, name)
             return self.value(p, key)
         widths = [get(w) for w in self.width_names]
@@ -225,17 +263,44 @@ class Model:
         return self.value(p, (i, "Center")), self.value(p, (i, "Amplitude")), widths, delta, \
             ratio
 
+    def baseline_curve(self, x, p, xref=0.0):
+        y = np.zeros_like(x, dtype=float)
+        if self.baseline != "none":
+            y = y + self.value(p, ("baseline", "offset"))
+        if self.baseline == "linear":
+            y = y + self.value(p, ("baseline", "slope")) * (x - xref)
+        return y
+
+    def line_curve(self, x, p, i):
+        """Line i alone (no baseline)."""
+        fm = self.value(p, ("shared", FM_NAME)) if self.fit_fm else self.fm
+        x0, amp, widths, delta, ratio = self.peak_params(p, i)
+        return line(x, self.profile, self.derivative, x0, amp, widths, delta, ratio, abs(fm))
+
     def evaluate(self, x, p, xref=0.0):
         y = np.zeros_like(x, dtype=float)
         if self.baseline != "none":
             y = y + self.value(p, ("baseline", "offset"))
         if self.baseline == "linear":
             y = y + self.value(p, ("baseline", "slope")) * (x - xref)
-        fm = self.value(p, ("shared", FM_NAME)) if self.fit_fm else self.fm
+        fm = abs(self.value(p, ("shared", FM_NAME)) if self.fit_fm else self.fm)
+        # each line only near its center (beyond, a Gaussian is zero and the
+        # Lorentzian wings are below 1e-4 of the height): fits of many lines
+        # cost about as much as one line
+        tail = _line_tail(self)
+        x = np.asarray(x, dtype=float)
+        local = x.size > 200 and _is_sorted(x)
         for i in range(self.n):
             x0, amp, widths, delta, ratio = self.peak_params(p, i)
-            y = y + line(x, self.profile, self.derivative, x0, amp, widths, delta, ratio,
-                         abs(fm))
+            if local:
+                reach = tail * max(abs(w) for w in widths) + 2 * fm * (self.derivative > 0) \
+                    + (2 * abs(delta) * 1e-6 * abs(x0) if self.doublet else 0.0)
+                lo, hi = np.searchsorted(x, [x0 - reach, x0 + reach])
+                if hi > lo:
+                    y[lo:hi] += line(x[lo:hi], self.profile, self.derivative, x0, amp, widths,
+                                     delta, ratio, fm)
+                continue
+            y = y + line(x, self.profile, self.derivative, x0, amp, widths, delta, ratio, fm)
         return y
 
 
@@ -274,7 +339,7 @@ def estimate_width(x, y, x0, base=None):
     return w if w > 0 else 10 * float(np.median(np.abs(np.diff(x))))
 
 
-def refine_center(x, y, xc, w, derivative, sgn, base=0.0):
+def refine_center(x, y, xc, w, derivative, sgn, base=0.0, limit=np.inf):
     """Starting center of the line clicked at xc (as in LLWP): the extremum of
     the data (smoothed over 3 points) within +/- w/2 of the click, the
     maximum for a line pointing up (sgn > 0) or the minimum; for a first
@@ -283,7 +348,8 @@ def refine_center(x, y, xc, w, derivative, sgn, base=0.0):
     step = float(np.median(np.abs(np.diff(x)))) if x.size > 1 else 1.0
     sm = np.convolve(y, np.ones(3) / 3, mode="same") if y.size >= 3 else y
     if derivative in (0, 2):
-        m = np.where(np.abs(x - xc) <= max(0.5 * w, 2 * step))[0]
+        # (limit: half the distance to the next click, a blend keeps its two lines)
+        m = np.where(np.abs(x - xc) <= max(min(0.5 * w, limit), 2 * step))[0]
         if m.size < 1:
             return xc
         v = sgn * (sm - base)
@@ -309,7 +375,9 @@ def refine_center(x, y, xc, w, derivative, sgn, base=0.0):
                         k, moved = j, True
                         break
         return float(x[cand[k]])
-    m = np.abs(x - xc) <= max(w, 3 * step)
+    # both lobes around the click (a click on one lobe, or past it, is common:
+    # the lobes are about one FWHM apart, the starting FWHM often too small)
+    m = np.abs(x - xc) <= max(min(2.5 * w, limit), 3 * step)
     if m.sum() < 3:
         return xc
     xs, ys = x[m], sm[m] - base
@@ -351,35 +419,105 @@ def peak_region(x, y, ref, derivative, sgn, base=0.0):
 
 def fit(x, y, centers, profile="gauss", derivative=0, width=None, same_width=False,
         baseline="constant", free_ratio=False, delta_ppm=START_DELTA_PPM, start=None,
-        center_window=CENTER_WINDOW, levels=None, fm=0.0, fit_fm=False):
+        center_window=CENTER_WINDOW, levels=None, fm=0.0, fit_fm=False, direction=0,
+        doppler=None):
+    """Fit the clicked lines (see _fit_once). A fitted FM deviation starts
+    from the value given and from 3, 10 and 30 times smaller ones (a value
+    far too large is a local minimum): the best fit is kept, compared on the
+    same points."""
+    args = (x, y, centers, profile, derivative, width, same_width, baseline, free_ratio,
+            delta_ppm, start, center_window, levels)
+    warm = bool(start) and ("shared", FM_NAME) in start
+    if not (fit_fm and fm and derivative in (1, 2)) or warm:
+        if warm:              # refit: the FM deviation of the previous fit
+            fm = abs(start[("shared", FM_NAME)]) or fm
+        return _fit_once(*args, fm=fm, fit_fm=fit_fm, direction=direction, doppler=doppler)
+    # each start gets a short budget (a start far from the solution wanders
+    # for thousands of steps), then the best one is refined fully
+    global _MAX_NFEV
+    results = []
+    _MAX_NFEV = SCAN_NFEV
+    try:
+        # the width of the lines without FM (quick): a deviation much larger than
+        # the lines is not worth trying (and makes the fitted region huge)
+        starts = [fm, fm / 3, fm / 10, fm / 30]
+        try:
+            plain = _fit_once(*args, fm=0.0, fit_fm=False, direction=direction, doppler=None)
+            m, p = plain["model"], plain["params"]
+            w = max(max(abs(v) for v in m.peak_params(p, i)[2]) for i in range(m.n))
+            keep = [f0 for f0 in starts if f0 <= 3 * w]
+            starts = keep if keep else [w / 2, w / 6]
+        except ValueError:
+            pass
+        for f0 in starts:
+            try:
+                results.append(_fit_once(*args, fm=f0, fit_fm=True, direction=direction,
+                                         doppler=doppler))
+            except ValueError:
+                pass
+    finally:
+        _MAX_NFEV = FULL_NFEV
+    if not results:
+        raise ValueError("The fit failed.")
+    xs = np.unique(np.concatenate([r["x"] for r in results]))     # all the fitted points
+    order = np.argsort(x)
+    yv = np.interp(xs, np.asarray(x, dtype=float)[order], np.asarray(y, dtype=float)[order])
+    best = min(results, key=lambda r: float(np.mean((curve(r, xs) - yv) ** 2)))
+    f_best = abs(best["values"].get(("shared", FM_NAME), fm))
+    try:
+        return _fit_once(*args[:10], dict(best["values"]), *args[11:], fm=f_best, fit_fm=True,
+                         direction=direction, doppler=doppler)
+    except ValueError:
+        return best
+
+
+def _fit_once(x, y, centers, profile="gauss", derivative=0, width=None, same_width=False,
+        baseline="constant", free_ratio=False, delta_ppm=START_DELTA_PPM, start=None,
+        center_window=CENTER_WINDOW, levels=None, fm=0.0, fit_fm=False, direction=0,
+        doppler=None):
     """Fit the lines clicked at `centers` (levels: the heights of the clicks,
     giving the polarity of each line: clicked above the baseline = a line
     pointing up). Each line starts at the extremum (or the zero crossing of
     a first derivative) near its click and its center stays within
     +/- center_window x the starting FWHM of that point; the other starting
-    values come from a scan (scan_start). See _fit."""
+    values come from a scan (scan_start). direction: +1 / -1 gives all the
+    lines that sign of amplitude (pointing up / down; first derivatives: up
+    then down / down then up along X), 0: from the clicks (first derivatives:
+    free). See _fit."""
     x_, y_ = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     step = float(np.median(np.abs(np.diff(x_)))) if x_.size > 1 else 1.0
     base = float(np.median(y_)) if baseline != "none" else 0.0
     levels = list(levels) if levels is not None else [None] * len(centers)
     peaks = []
+    clicks = [float(c) for c in centers]
     for c, lvl in zip(centers, levels):
         c = float(c)
+        others = [abs(c - o) for o in clicks if o != c]
+        limit = 0.5 * min(others) if others else np.inf
         w0 = width if width else estimate_width(x_, y_, c, base)
-        if derivative == 1:
+        if doppler and PROFILES[profile][1] in GAUSS_WIDTH:
+            w0 = doppler * abs(c)            # (Voigt: the Lorentzian part starts below)
+        if direction:
+            sgn = 1.0 if direction > 0 else -1.0
+        elif derivative == 1:
             sgn = 0.0
         elif lvl is not None:                    # the click tells the polarity
             sgn = 1.0 if lvl >= base else -1.0
         else:
             sgn = polarity(x_, y_, c, base, max(center_window * w0, 2 * step))
-        ref = refine_center(x_, y_, c, w0, derivative, sgn or 1.0, base)
+        ref = refine_center(x_, y_, c, w0, derivative, sgn or 1.0, base, limit)
         peaks.append((ref, sgn, w0))
     peaks.sort(key=lambda p: p[0])
     refs = [p[0] for p in peaks]
-    if start is None:
-        start = {}
+    # start: values of a previous fit (refit) for some lines; the others are scanned
+    warm = bool(start) and all((i, "Center") in start for i in range(len(peaks)))
+    start = dict(start or {})
+    if not warm:
         for i, (ref, sgn, w0) in enumerate(peaks):
-            for name, val in scan_start(x_, y_, ref, profile, derivative, width, baseline,
+            if (i, "Center") in start:
+                continue
+            scan_w = w0 if doppler and PROFILES[profile][1] in GAUSS_WIDTH else width
+            for name, val in scan_start(x_, y_, ref, profile, derivative, scan_w, baseline,
                                         delta_ppm, center_window, sgn, w0, fm).items():
                 if same_width and name not in ("Center", "Amplitude"):
                     start.setdefault(("shared", name), val)
@@ -396,6 +534,11 @@ def fit(x, y, centers, profile="gauss", derivative=0, width=None, same_width=Fal
         lo, hi = max(lo, ref - r), min(hi, ref + r)   # inside the clicked peak
         lo, hi = min(lo, ref - step), max(hi, ref + step)
         ranges.append((lo, hi))
+    for k in range(len(ranges) - 1):      # close lines: each stays on its side
+        mid = 0.5 * (refs[k] + refs[k + 1])
+        if ranges[k][1] > mid and refs[k + 1] - refs[k] > 2 * step:
+            ranges[k] = (ranges[k][0], mid)
+            ranges[k + 1] = (max(ranges[k + 1][0], mid), ranges[k + 1][1])
     # only the data around the clicked lines are fitted (as when zooming on
     # them in LLWP): the other lines of the view would bias the fit
     names = BASE[PROFILES[profile][1]][1]
@@ -414,7 +557,9 @@ def fit(x, y, centers, profile="gauss", derivative=0, width=None, same_width=Fal
     x, y = x_[mask], y_[mask]
     result = _fit(x, y, refs, profile, derivative, width, same_width, baseline,
                   free_ratio, delta_ppm, start, 1.0, ranges, [p[1] for p in peaks],
-                  fm=fm, fit_fm=fit_fm)
+                  fm=fm, fit_fm=fit_fm, doppler=doppler)
+    if _MAX_NFEV == SCAN_NFEV or warm:  # quick look at an FM start / refit from a fit
+        return result
     if any(k[1] == "Center" for k in start):
         # safety net: also start directly from the clicked peaks (their height,
         # the starting width) and keep the better fit
@@ -429,7 +574,7 @@ def fit(x, y, centers, profile="gauss", derivative=0, width=None, same_width=Fal
         try:
             other = _fit(x, y, refs, profile, derivative, width, same_width, baseline,
                          free_ratio, delta_ppm, direct, 1.0, ranges, [p[1] for p in peaks],
-                         fm=fm, fit_fm=fit_fm)
+                         fm=fm, fit_fm=fit_fm, doppler=doppler)
             if other["rms"] < result["rms"]:
                 result = other
         except ValueError:
@@ -447,7 +592,7 @@ def fit(x, y, centers, profile="gauss", derivative=0, width=None, same_width=Fal
         try:
             again = _fit(x_[mask2], y_[mask2], refs, profile, derivative, width, same_width,
                          baseline, free_ratio, delta_ppm, dict(vals), 1.0, ranges,
-                         [p[1] for p in peaks], fm=fm, fit_fm=fit_fm)
+                         [p[1] for p in peaks], fm=fm, fit_fm=fit_fm, doppler=doppler)
             result = again
         except ValueError:
             pass
@@ -510,7 +655,7 @@ def scan_start(x, y, x0, profile, derivative, width, baseline, delta_ppm,
 
 def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_ratio,
          delta_ppm, start, width_factor, center_ranges=None, signs=None, fm=0.0,
-         fit_fm=False):
+         fit_fm=False, doppler=None):
     """Fit peaks starting at `centers` on (x, y). width: starting FWHM (None:
     from the data). start: previous parameters {name key: value} to start
     from. Returns dict model, params, errors, fitted (y of the model on x),
@@ -524,7 +669,7 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
     if not centers:
         raise ValueError("Click on the peaks to fit.")
     model = Model(profile, derivative, len(centers), same_width, baseline, free_ratio,
-                  fm, fit_fm)
+                  fm, fit_fm, doppler)
     if x.size < len(model.names) + 2:
         raise ValueError("Not enough points in the view for this fit: zoom out a little.")
     xref = float(np.mean(x))
@@ -555,7 +700,7 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
             g = abs(fm) if fm else 0.5 * (width or estimate_width(x, y, centers[0], base0))
         else:                          # ratio
             g = 1.0
-        if name == "Amplitude" and derivative in (0, 2):
+        if name == "Amplitude" and (derivative in (0, 2) or (signs is not None and signs[who])):
             # the line keeps the polarity of the data at the click (a peak is not
             # fitted by an upside-down line on its dips); free for 1st derivatives
             if signs is not None and signs[who]:
@@ -592,12 +737,14 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
     def resid(p):
         return model.evaluate(x, p, xref) - y
     res = optimize.least_squares(resid, guesses, bounds=(lows, highs), x_scale="jac",
-                                 max_nfev=2000)
+                                 max_nfev=_MAX_NFEV,
+                                 jac_sparsity=_sparsity(model, x, guesses, highs, fm, delta_ppm))
     p = res.x
     r = res.fun
     dof = max(1, x.size - p.size)
     try:
-        cov = np.linalg.pinv(res.jac.T @ res.jac) * (r @ r) / dof
+        jac = res.jac.toarray() if hasattr(res.jac, "toarray") else res.jac   # (sparse)
+        cov = np.linalg.pinv(jac.T @ jac) * (r @ r) / dof
         err = np.sqrt(np.clip(np.diag(cov), 0, None))
     except (np.linalg.LinAlgError, ValueError):
         err = np.full(p.size, np.nan)
@@ -608,6 +755,65 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
             "values": dict(zip(model.names, p))}
 
 
+def _line_tail(model):
+    """Lines are computed over +/- this x their largest width (Lorentzian
+    derivatives: their wings fall off faster)."""
+    tail = LINE_REACH.get(model.base, LINE_REACH["lorentz"])
+    if model.base in ("lorentz", "voigt"):
+        tail /= (1, 5, 10)[min(model.derivative, 2)]
+    return tail
+
+
+def _is_sorted(x):
+    return x.size < 2 or bool(x[-1] >= x[0] and np.all(np.diff(x) >= 0))
+
+
+def _sparsity(model, x, p0, highs, fm, delta_ppm):
+    """Points affected by each parameter (for the numerical Jacobian): the
+    parameters of a line only change the points around it, so those of lines
+    far apart are varied together (one evaluation instead of one each); the
+    baseline and the shared parameters change all the points. None when the
+    lines are not far apart (no gain)."""
+    if model.n < 2 or x.size < 50:
+        return None
+    from scipy.sparse import lil_matrix
+    names = model.names
+    fmax = max([abs(fm or 0.0)] + [p0[j] for j, k in enumerate(names) if k[1] == FM_NAME])
+    tail = _line_tail(model)                    # as Model.evaluate
+    reach = []
+    for i in range(model.n):
+        c = p0[names.index((i, "Center"))]
+        ws = [p0[j] for j, k in enumerate(names)
+              if k[1].startswith("FWHM") and k[0] in (i, "shared")]
+        if model.doppler:
+            ws.append(model.doppler * abs(c))
+        w = 1.5 * max(ws) if ws else np.ptp(x)      # (the widths may grow during the fit)
+        split = 2 * MAX_DELTA_FACTOR * max(delta_ppm, 1e-6) * 1e-6 * abs(c) \
+            if model.doublet else 0.0
+        reach.append((c, tail * w + 3 * fmax + split))
+    sp = lil_matrix((x.size, len(names)), dtype=np.int8)
+    covered = 0
+    for j, (who, _name) in enumerate(names):
+        if isinstance(who, int):
+            c, r = reach[who]
+            rows = np.nonzero(np.abs(x - c) <= r)[0]
+            covered += rows.size
+        else:
+            rows = np.arange(x.size)
+        sp[rows, j] = 1
+    if covered > 0.5 * x.size * sum(isinstance(k[0], int) for k in names):
+        return None                   # the lines cover most points: no gain
+    return sp.tocsr()
+
+
 def curve(result, x):
     """The fitted model on other X points (e.g. a fine grid for the plot)."""
     return result["model"].evaluate(np.asarray(x, dtype=float), result["params"], result["xref"])
+
+
+def line_curves(result, x):
+    """(baseline, [each line alone]) of the fit on X points, lines in order of center."""
+    m, p = result["model"], result["params"]
+    x = np.asarray(x, dtype=float)
+    order = np.argsort([m.value(p, (i, "Center")) for i in range(m.n)])
+    return m.baseline_curve(x, p, result["xref"]), [m.line_curve(x, p, int(i)) for i in order]

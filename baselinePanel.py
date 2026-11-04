@@ -36,6 +36,11 @@ def qenum(owner, enum_name, member):
         return getattr(owner, member)
 
 
+def _odd(n):
+    n = int(n)
+    return n if n % 2 else n + 1
+
+
 class BaselinePanel(QtWidgets.QWidget):
     """Subclasses implement items() -> list of dicts {key, label, x (MHz,
     sorted), ch {name: y}, plot} and optionally kind (file type), unit and xs
@@ -531,8 +536,14 @@ class BaselinePanel(QtWidgets.QWidget):
                     + (f", {pv['masked']} masked by the peak finder" if s["mask_lines"] else "")
                     + ".")
             else:
-                self.status.setText(f"{len(x)}/{len(it['x'])} points kept, "
-                                    f"{pv['outliers']} outlier point(s) interpolated.")
+                text = (f"{len(x)}/{len(it['x'])} points kept, "
+                        f"{pv['outliers']} outlier point(s) interpolated.")
+                wide, win = pv.get("widest", 0), pv.get("window", 0)
+                if win and wide * 3 > win:      # the filter is about as wide as the lines
+                    text += (f"<br><span style='color:#b9770e'>The lines span up to {wide} "
+                             f"points, too many for a window of {win}: the baseline follows "
+                             f"them. Use a window of at least {_odd(5 * wide)} points.</span>")
+                self.status.setText(text)
         except (ValueError, np.linalg.LinAlgError) as e:
             self.result = self.preview = None
             if s.get("mode") == "custom" and not self._check_custom():

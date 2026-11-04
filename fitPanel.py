@@ -29,6 +29,7 @@ DEFAULT_FIT_COLOR = "#DC267F"
 MAX_FIT_POINTS = 400000
 DEFAULT_WIDTH_MHZ = 1.0          # starting FWHM of millimeter-wave spectra
 DEFAULT_WIDTH_CM = 0.001         # starting FWHM of FT-IR spectra (cm-1)
+CM1_MHZ = 29979.2458             # MHz per cm-1
 FREQ_UNITS_MHZ = {"Hz": 1e-6, "kHz": 1e-3, "MHz": 1.0, "GHz": 1e3, "THz": 1e6}
 PLOT_BINS = 20000
 
@@ -148,22 +149,39 @@ class FitPanel(QtWidgets.QWidget):
         self.fm = QtWidgets.QDoubleSpinBox()
         self.fm.setDecimals(3)
         self.fm.setRange(0, 1e9)
-        self.fm.setSuffix(" kHz")
-        self.fm.setSpecialValueText("off")
         self.fm.setMinimumWidth(60)
         self.fm.setKeyboardTracking(False)
-        self.fm.setToolTip("FM deviation of the source at the output frequency (after the "
-                           "multiplier, as written in the file headers). Off: the "
-                           "trace is the derivative of the profile (small deviation). Else "
-                           "the 1f / 2f trace is the harmonic of the line seen through the "
-                           "modulation, wider than the derivative.")
-        self.fm.valueChanged.connect(lambda _v: self.refit())
-        self.fit_fm = QtWidgets.QCheckBox("fit")
-        self.fit_fm.setToolTip("Fit the FM deviation (starting from the value given). It is "
-                               "poorly determined when smaller than the line width.")
-        self.fit_fm.toggled.connect(lambda _v: self.refit())
+        self.fm.setToolTip("FM deviation of the radiation (mm-wave: at the output of the "
+                           "multiplier, as written in the file headers; DFG: of the "
+                           "difference frequency). The 1f / 2f trace is then the harmonic "
+                           "of the line seen through the modulation, wider than the "
+                           "derivative.")
+        self.fm.valueChanged.connect(lambda _v: self._fm_edited())
+        self.fm_unit = QtWidgets.QComboBox()
+        self.fm_unit.addItem("kHz", 1.0)             # kHz per unit of the field
+        self.fm_unit.addItem("MHz", 1000.0)
+        self.fm_unit.addItem("cm-1", CM1_MHZ * 1000.0)
+        self.fm_unit.currentIndexChanged.connect(lambda _i: self._fm_edited())
+        # last choice for files without the deviation in their header: (value, unit, mode)
+        self._fm_manual = (0.0, 0, "none")
+        self._fm_from_header = False
+        self._fm_from_header_hz = None
+        self._fm_is_default = False     # the value is only the starting guess (DFG: 0.01 cm-1)
+        self.fm_mode = QtWidgets.QComboBox()
+        self.fm_mode.addItem("none (pure profile derivative)", "none")
+        self.fm_mode.addItem("FM deviation fixed", "fixed")
+        self.fm_mode.addItem("FM deviation fitted", "fitted")
+        self.fm_mode.setToolTip(
+            "None: the trace is the derivative of the profile (pure Gaussian, Lorentzian... "
+            "derivative). Fixed: the harmonic of the modulated line, with the deviation "
+            "given. Fitted: the deviation is fitted, starting from the value given (poorly "
+            "determined when smaller than the line width).")
+        compact(self.fm_mode, 10)
+        self.fm_mode.currentIndexChanged.connect(lambda _i: self._fm_mode_changed())
+        self.fm_mode_label = QtWidgets.QLabel("Modulation:")
+        f.addRow(self.fm_mode_label, self.fm_mode)
         row.addWidget(self.fm, 1)
-        row.addWidget(self.fit_fm)
+        row.addWidget(self.fm_unit)
         self.fm_label = QtWidgets.QLabel("FM deviation:")
         f.addRow(self.fm_label)
         f.addRow(row)
@@ -184,6 +202,47 @@ class FitPanel(QtWidgets.QWidget):
         self.same = QtWidgets.QCheckBox("Same width for all peaks")
         self.same.toggled.connect(lambda _v: self.refit())
         f.addRow(self.same)
+        # Gaussian width fixed to the Doppler width of the molecule
+        self.use_doppler = QtWidgets.QCheckBox("Gaussian FWHM = Doppler width")
+        self.use_doppler.setToolTip(
+            "Fix the Gaussian FWHM of each line to the Doppler width at its center, "
+            "7.162e-7 \u00d7 center \u00d7 \u221a(T / M), from the mass M of the molecule "
+            "(u) and the temperature T. Voigt: the Lorentzian part stays free (pressure, "
+            "source linewidth...).")
+        self.use_doppler.toggled.connect(lambda on: (self._doppler_enable(), self.refit()))
+        f.addRow(self.use_doppler)
+        row = QtWidgets.QHBoxLayout()
+        self.mass = QtWidgets.QDoubleSpinBox()
+        self.mass.setRange(1.0, 10000.0)
+        self.mass.setDecimals(3)
+        self.mass.setValue(32.026)
+        self.mass.setSuffix(" u")
+        self.mass.setToolTip("Mass of the molecule (u), e.g. 32.026 for CH3OH, 18.011 for H2O")
+        self.temp = QtWidgets.QDoubleSpinBox()
+        self.temp.setRange(1.0, 5000.0)
+        self.temp.setDecimals(1)
+        self.temp.setValue(296.0)
+        self.temp.setSuffix(" K")
+        self.temp.setToolTip("Temperature of the gas")
+        for w in (self.mass, self.temp):
+            w.setKeyboardTracking(False)
+            w.setMinimumWidth(60)
+            w.valueChanged.connect(lambda _v: self.refit())
+        self.mass_label, self.temp_label = QtWidgets.QLabel("Mass:"), QtWidgets.QLabel("T:")
+        row.addWidget(self.mass_label)
+        row.addWidget(self.mass, 1)
+        row.addWidget(self.temp_label)
+        row.addWidget(self.temp, 1)
+        f.addRow(row)
+        self.direction = QtWidgets.QComboBox()
+        for d in (0, 1, -1):
+            self.direction.addItem("", d)
+        self.direction.setToolTip("Direction of all the lines. From the clicks: a click above "
+                                  "the baseline is a line pointing up (first derivatives: "
+                                  "free). Forcing one direction helps with close doublets.")
+        compact(self.direction, 10)
+        self.direction.currentIndexChanged.connect(lambda _i: self.refit())
+        f.addRow("Lines:", self.direction)
         row = QtWidgets.QHBoxLayout()
         self.auto_width = QtWidgets.QCheckBox("auto")
         self.auto_width.setChecked(True)
@@ -228,6 +287,11 @@ class FitPanel(QtWidgets.QWidget):
         for b in (b_fit, b_last, b_clear):
             row.addWidget(b)
         f.addRow(row)
+        self.show_lines = QtWidgets.QCheckBox("Show individual traces")
+        self.show_lines.setToolTip("Draw each fitted line alone (on the fitted baseline); "
+                                   "they are also saved with the results")
+        self.show_lines.toggled.connect(lambda _v: self.draw(keep_view=True))
+        f.addRow(self.show_lines)
         hint = QtWidgets.QLabel("Zoom on the lines, then click on each peak (right click: "
                                 "remove the nearest), also with the zoom tool on: a click "
                                 "picks, a drag zooms. The fit uses the points in view "
@@ -292,19 +356,81 @@ class FitPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------- FM deviation
     def _fm_units(self):
-        """Display units per kHz (None: no FM for this unit, e.g. cm-1)."""
+        """Display units per unit of the FM field (kHz or MHz); None when the
+        plot unit is not linear in frequency (wavelength)."""
         u = self.unit()
-        return 1e-3 / FREQ_UNITS_MHZ[u] if u in FREQ_UNITS_MHZ else None
+        per_khz = (1e-3 / FREQ_UNITS_MHZ[u] if u in FREQ_UNITS_MHZ else
+                   1e-3 / CM1_MHZ if u == "cm-1" else None)
+        return None if per_khz is None else per_khz * self.fm_unit.currentData()
+
+    def fm_mode_key(self):
+        return self.fm_mode.currentData()
+
+    def _set_fm_mode(self, mode):
+        self.fm_mode.blockSignals(True)
+        self.fm_mode.setCurrentIndex(self.fm_mode.findData(mode))
+        self.fm_mode.blockSignals(False)
+        self._fm_widgets()
+
+    def _fm_widgets(self):
+        used = self.fm_mode_key() != "none"
+        for w in (self.fm, self.fm_unit):
+            w.setEnabled(used)
+
+    def _remember_manual(self):
+        if not self._fm_from_header:     # for the next file without a header value
+            self._fm_touched = True      # (the user's choice replaces the default)
+            self._fm_manual = (self.fm.value(), self.fm_unit.currentIndex(), self.fm_mode_key())
+
+    def _fm_edited(self):
+        self._fm_is_default = False      # typed: used as it is
+        if self.fm_mode_key() == "none" and self.fm.value() > 0:
+            self._set_fm_mode("fixed")   # typing a deviation uses it
+        self._remember_manual()
+        self._set_fm_note()
+        self.refit()
+
+    def _fm_mode_changed(self):
+        self._fm_widgets()
+        self._remember_manual()
+        self._set_fm_note()
+        self.refit()
+
+    def _set_fm_note(self):
+        hz, mode = self._fm_from_header_hz, self.fm_mode_key()
+        if mode == "none":
+            text = ("Pure profile derivative (no modulation)"
+                    + (f"; the file header gives {hz / 1e3:g} kHz" if hz else ""))
+        elif hz:
+            text = f"From the file header: {hz / 1e3:g} kHz" + (", fitted from it"
+                                                                 if mode == "fitted" else "")
+        elif self._fm_is_default and mode == "fitted":
+            text = "Not in the file header: fitted, starting from 0.01 cm-1"
+        else:
+            text = ("Fitted, starting from this value" if mode == "fitted" else
+                    "Fixed to this value") + " (kept for the next files)"
+        self.fm_note.setText(text)
+
+    def _direction_labels(self):
+        first = self.derivative.currentData() == 1
+        labels = (["free", "all up then down", "all down then up"] if first else
+                  ["from the clicks", "all pointing up", "all pointing down"])
+        for i, text in enumerate(labels):
+            self.direction.setItemText(i, text)
 
     def _fm_enable(self):
+        self._direction_labels()
         on = self._fm_units() is not None and self.derivative.currentData() in (1, 2)
-        for w in (self.fm, self.fit_fm, self.fm_label, self.fm_note):
+        for w in (self.fm, self.fm_unit, self.fm_mode, self.fm_mode_label, self.fm_label,
+                  self.fm_note):
             w.setVisible(on)
 
     def fm_value(self):
-        """FM deviation in the display unit (0: off)."""
+        """FM deviation in the display unit (0: no modulation)."""
         k = self._fm_units()
-        return self.fm.value() * k if k and self.derivative.currentData() in (1, 2) else 0.0
+        if not k or self.derivative.currentData() not in (1, 2) or self.fm_mode_key() == "none":
+            return 0.0
+        return self.fm.value() * k
 
     def selected(self):          # nothing is hidden: the fit writes no spectrum
         return []
@@ -314,8 +440,12 @@ class FitPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------- opening
     def open(self):
+        # the spectral region shown in the main plot: the fit tab opens on it
+        axes = self.host.figure.axes
+        self._start_xlim = tuple(sorted(axes[0].get_xlim())) if axes else None
         self.spec = self.spectrum()
         self.peaks, self.result, self._view = [], None, None
+        self._warm = None
         self.active = True
         self.status.setText("")
         if self.spec is None:
@@ -343,11 +473,30 @@ class FitPanel(QtWidgets.QWidget):
             self.derivative.setCurrentIndex(self.derivative.findData(harm))
             self.derivative.blockSignals(False)
         hz = self.header_fm_hz() if self.spec is not None else None
-        self.fm.blockSignals(True)
-        self.fm.setValue(hz / 1e3 if hz else 0.0)
-        self.fm.blockSignals(False)
-        self.fm_note.setText(f"From the file header: {hz / 1e3:g} kHz" if hz else
-                             "Not in the file header: type it if known")
+        for w in (self.fm, self.fm_unit):
+            w.blockSignals(True)
+        default = None
+        if hz:                           # the header value, used as it is
+            self.fm_unit.setCurrentIndex(0 if hz < 1e6 else 1)
+            self.fm.setValue(hz / 1e3 / self.fm_unit.currentData())
+            mode = "fixed"
+        else:                            # (e.g. DFG scans: the last choice, or the default)
+            manual = self._fm_manual
+            default = None
+            if not manual[0] and manual[2] == "none" and not getattr(self, "_fm_touched", False):
+                default = self.default_fm()
+            if default:                  # a guess: fitted, starting from it
+                manual = (default[0], default[1], "fitted")
+            self.fm_unit.setCurrentIndex(manual[1])
+            self.fm.setValue(manual[0])
+            mode = manual[2]
+        self._fm_from_header = bool(hz)
+        self._fm_from_header_hz = hz
+        self._fm_is_default = bool(not hz and default)
+        for w in (self.fm, self.fm_unit):
+            w.blockSignals(False)
+        self._set_fm_mode(mode)
+        self._set_fm_note()
         self._fm_enable()
         if self._cid is None:      # a click = press and release without moving (zoom on or off)
             self._cid = (self.host.canvas.mpl_connect("button_press_event", self._on_press),
@@ -382,8 +531,54 @@ class FitPanel(QtWidgets.QWidget):
                                    "Normal profile, or its first or second derivative "
                                    "(e.g. frequency-modulated spectra)")
         self.derivative.blockSignals(False)
+        self._doppler_enable()
         if refit:
             self.refit()
+
+    def _doppler_enable(self):
+        gauss = LS.PROFILES[self.profile.currentData()][1] in LS.GAUSS_WIDTH
+        self.use_doppler.setVisible(gauss)
+        on = gauss and self.use_doppler.isChecked()
+        for w in (self.mass, self.temp, self.mass_label, self.temp_label):
+            w.setVisible(on)
+
+    def doppler_value(self):
+        if self.use_doppler.isChecked() and \
+                LS.PROFILES[self.profile.currentData()][1] in LS.GAUSS_WIDTH:
+            return LS.doppler_factor(self.mass.value(), self.temp.value())
+        return None
+
+    def _doppler_check(self, xs, ys, peaks, args):
+        """Gaussian fixed to the Doppler width: compare with a fit of a free
+        width; lines much wider than Doppler need a Voigt (Lorentzian part)."""
+        self._doppler_note = ""
+        model = self.result["model"]
+        if not model.doppler or model.base != "gauss":
+            return
+        free = dict(args, doppler=None, fit_fm=False,
+                    fm=abs(self.result["values"].get(("shared", LS.FM_NAME), args["fm"])))
+        try:
+            r = LS.fit(xs, ys, peaks, **free)
+        except ValueError:
+            return
+        m, p = r["model"], r["params"]
+        ratios = []
+        for i in range(m.n):
+            w = abs(m.peak_params(p, i)[2][0])
+            ratios.append(w / (model.doppler * abs(m.value(p, (i, "Center")))))
+        worst = max(ratios) if ratios else 1.0
+        if worst > 1.5 and r["rms"] < 0.8 * self.result["rms"]:
+            self._doppler_note = (
+                f"The lines are up to {worst:.1f}\u00d7 wider than the Doppler width (a free "
+                f"Gaussian fits better: rms {r['rms']:.3g} instead of "
+                f"{self.result['rms']:.3g}): the extra width is not Doppler (pressure, source "
+                f"linewidth...). Choose the Voigt profile: Gaussian = Doppler, Lorentzian "
+                f"fitted.")
+
+    def default_fm(self):
+        """(value, unit index) of the FM deviation of a file without it in its
+        header (subclasses: e.g. DFG scans), or None."""
+        return None
 
     def _show_colors(self):
         for b, c in ((self.b_data_color, self.data_color), (self.b_fit_color, self.fit_color)):
@@ -480,23 +675,63 @@ class FitPanel(QtWidgets.QWidget):
                     free_ratio=self.free_ratio.isChecked(), delta_ppm=self.delta.value(),
                     center_window=self.center_window.value(),
                     levels=[p[1] for p in self.peaks], fm=self.fm_value(),
-                    fit_fm=self.fit_fm.isChecked() and self.fm_value() > 0)
+                    fit_fm=self.fm_mode_key() == "fitted" and self.fm_value() > 0,
+                    direction=self.direction.currentData(), doppler=self.doppler_value())
         xs, ys, peaks = x[sel], y[sel], [p[0] for p in self.peaks]
+        start = self._warm_start(args)
 
         def job():
-            return LS.fit(xs, ys, peaks, **args)
+            return LS.fit(xs, ys, peaks, start=start, **args)
         run = getattr(self.host, "run_busy", None)
         try:
             self.result = run("Fitting…", job) if run else job()
             self.result["range"] = (lo, hi)
             self.result["settings"] = args
-            self.status.setText("" if self.result["success"] else
-                                f"The fit did not converge: {self.result['message']}")
+            self._remember_fit(args)
+            self._doppler_check(xs, ys, peaks, args)
+            self.status.setText(
+                (getattr(self, "_doppler_note", "") or "") if self.result["success"] else
+                f"The fit did not converge: {self.result['message']}")
         except ValueError as e:
             self.result = None
             self.status.setText(f"Cannot fit: {e}")
         self._show_table()
         self.draw(keep_view=True)
+
+    # ------------------------------------------------------------- refits
+    @staticmethod
+    def _signature(args):
+        """Settings that change the model (a refit with other settings starts anew)."""
+        keys = ("profile", "derivative", "same_width", "baseline", "free_ratio", "fit_fm",
+                "direction", "doppler", "width", "delta_ppm", "center_window")
+        sig = tuple((k, args.get(k)) for k in keys)
+        return sig if args.get("fit_fm") else sig + (("fm", args.get("fm")),)
+
+    def _remember_fit(self, args):
+        """The fitted values of each clicked line (lines are in order of
+        frequency, as the clicks): the next fit starts from them."""
+        vals = self.result["values"]
+        clicks = sorted(self.peaks, key=lambda p: p[0])
+        self._warm = {"sig": self._signature(args),
+                      "lines": {c: {n: v for (who, n), v in vals.items() if who == k}
+                                for k, c in enumerate(clicks)},
+                      "shared": {key: v for key, v in vals.items()
+                                 if not isinstance(key[0], int)}}
+
+    def _warm_start(self, args):
+        """Starting values from the previous fit for the lines clicked before
+        (a new line is searched from its click); None: no previous fit."""
+        warm = getattr(self, "_warm", None)
+        if not warm or warm["sig"] != self._signature(args):
+            return None
+        start = {}
+        for k, c in enumerate(sorted(self.peaks, key=lambda p: p[0])):
+            for name, v in warm["lines"].get(c, {}).items():
+                start[(k, name)] = v
+        if not start:
+            return None
+        start.update(warm["shared"])
+        return start
 
     # ------------------------------------------------------------- results
     def result_rows(self):
@@ -522,8 +757,12 @@ class FitPanel(QtWidgets.QWidget):
             for n in names:
                 key = ("shared", n) if (model.same and n not in ("Center", "Amplitude",
                                                                   "Ratio high/low")) else (i, n)
-                j = model.names.index(key)
-                row += list(fmt_pm(p[j], err[j]))
+                if key in model.names:
+                    j = model.names.index(key)
+                    row += list(fmt_pm(p[j], err[j]))
+                else:                            # Doppler width: fixed, from the center
+                    c = model.value(p, (i, "Center"))
+                    row += [f"{model.doppler * abs(c):.6g}", "Doppler"]
             rows.append(row)
         return heads, rows
 
@@ -539,11 +778,12 @@ class FitPanel(QtWidgets.QWidget):
             j = model.names.index(("shared", LS.FM_NAME))
             k = self._fm_units() or 1.0
             v, e = fmt_pm(abs(p[j]) / k, err[j] / k)
-            parts.append(f"FM deviation (fitted): {v} ± {e} kHz"
+            parts.append(f"FM deviation (fitted): {v} ± {e} {self.fm_unit.currentText()}"
                          + (" (not determined by the data: fix it)" if not err[j] < abs(p[j])
                             else ""))
         elif model.fm:
-            parts.append(f"FM deviation: {model.fm / (self._fm_units() or 1.0):g} kHz (fixed)")
+            parts.append(f"FM deviation: {model.fm / (self._fm_units() or 1.0):g} "
+                         f"{self.fm_unit.currentText()} (fixed)")
         for name in ("offset", "slope"):
             if ("baseline", name) in model.names:
                 j = model.names.index(("baseline", name))
@@ -551,21 +791,40 @@ class FitPanel(QtWidgets.QWidget):
                 parts.append(f"baseline {name}: {v} ± {e}")
         if model.same:
             parts.append("same width for all peaks")
+        if model.doppler:
+            parts.append(f"Gaussian FWHM = Doppler width (M = {self.mass.value():g} u, "
+                         f"T = {self.temp.value():g} K)")
         return "; ".join(parts)
 
     def _show_table(self):
         heads, rows = self.result_rows()
         t = self.table
         t.clear()
-        t.setColumnCount(len(heads))
+        # first column: a button removing that line from the fit
+        t.setColumnCount(len(heads) + 1 if rows else len(heads))
         t.setRowCount(len(rows))
-        t.setHorizontalHeaderLabels(heads)
+        t.setHorizontalHeaderLabels([""] + heads if rows else heads)
         for i, row in enumerate(rows):
+            b = QtWidgets.QToolButton()
+            b.setText("\u2715")
+            b.setAutoRaise(True)
+            b.setToolTip(f"Remove line {i + 1} from the fit")
+            b.clicked.connect(lambda _c=False, k=i: self.remove_line(k))
+            t.setCellWidget(i, 0, b)
             for j, text in enumerate(row):
-                t.setItem(i, j, QtWidgets.QTableWidgetItem(text))
+                t.setItem(i, j + 1, QtWidgets.QTableWidgetItem(text))
         t.resizeColumnsToContents()
         self.summary.setText(self.summary_text() if self.result is not None else
                              "Click on the peaks in the plot." if self.active else "")
+
+    def remove_line(self, row):
+        """Remove the line of table row `row` and fit the others again. The rows
+        are in order of center and each center stays between its neighbours:
+        row k is the k-th click in frequency order."""
+        order = sorted(range(len(self.peaks)), key=lambda i: self.peaks[i][0])
+        if 0 <= row < len(order):
+            self.peaks.pop(order[row])
+            self.refit()
 
     def results_text(self):
         heads, rows = self.result_rows()
@@ -584,13 +843,14 @@ class FitPanel(QtWidgets.QWidget):
 
     def save_results(self):
         """The results (table), and the fit trace and the residuals over the
-        whole spectrum: 3 files, by default in the Processed folder."""
+        whole spectrum, and each line alone: 4 files, by default in the Processed
+        folder."""
         text = self.results_text()
         if not text:
             self.status.setText("Nothing to save: fit some peaks first.")
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save the fit results (also saves the fit trace and the residuals)",
+            self, "Save the fit results (also saves the fit trace, the residuals and the lines)",
             self.default_save_path(), "Text files (*.txt);;All files (*)")
         if not path:
             return
@@ -599,7 +859,8 @@ class FitPanel(QtWidgets.QWidget):
         ext = ext or ".txt"
         if root.endswith("_fit"):
             root = root[:-4]
-        paths = [root + "_fit" + ext, root + "_fit_trace" + ext, root + "_fit_residuals" + ext]
+        paths = [root + "_fit" + ext, root + "_fit_trace" + ext, root + "_fit_residuals" + ext,
+                 root + "_fit_lines" + ext]
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             with open(paths[0], "w", encoding="utf-8") as fh:
@@ -611,6 +872,12 @@ class FitPanel(QtWidgets.QWidget):
                 np.savetxt(p_, np.column_stack([x, col]), fmt="%.12g", delimiter="\t",
                            header="\n".join(h[2:] for h in head)
                            + f"\nx ({self.unit()})\t{name}", comments="# ")
+            base, parts = LS.line_curves(self.result, x)
+            np.savetxt(paths[3], np.column_stack([x, base] + parts), fmt="%.12g", delimiter="\t",
+                       header="\n".join(h[2:] for h in head)
+                       + "\neach line alone (no baseline), in the order of the results table"
+                       + f"\nx ({self.unit()})\tbaseline\t"
+                       + "\t".join(f"line {k + 1}" for k in range(len(parts))), comments="# ")
             self.status.setText("Saved: " + ", ".join(os.path.basename(q) for q in paths)
                                 + f" in {os.path.dirname(os.path.abspath(path))}")
         except OSError as e:
@@ -627,9 +894,22 @@ class FitPanel(QtWidgets.QWidget):
         elif rescale is False and len(fig.axes) == 2:
             view = (fig.axes[0].get_xlim(), fig.axes[0].get_ylim())
         with mpl.rc_context({"font.size": self.host.font_size}):
-            fig.clear()
-            fig.set_layout_engine("constrained", h_pad=0, hspace=0)
-            ax, bx = fig.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [2.2, 1]})
+            # the same axes are kept while the tab is open: the toolbar's
+            # previous / next views refer to them (new axes would lose them)
+            own = getattr(self, "_axes", None)
+            if own is not None and tuple(fig.axes) == own:
+                ax, bx = own
+                ax.cla()
+                bx.cla()
+            else:
+                fig.clear()
+                fig.set_layout_engine("constrained", h_pad=0, hspace=0)
+                ax, bx = fig.subplots(2, 1, sharex=True,
+                                      gridspec_kw={"height_ratios": [2.2, 1]})
+                self._axes = (ax, bx)
+                nav = getattr(self.host, "nav", None)
+                if nav is not None:
+                    nav.update()           # forget the views of the previous plots
             ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
             if self.spec is not None:
                 x, y = self.spec["x"], self.spec["y"]
@@ -644,6 +924,13 @@ class FitPanel(QtWidgets.QWidget):
                     # range plotted (with the fitted baseline)
                     xd, yd = x[m], y[m]
                     xf = np.linspace(xd.min(), xd.max(), int(min(max(2000, 4 * xd.size), 400000)))
+                    if self.show_lines.isChecked():
+                        base, parts = LS.line_curves(r, xf)
+                        for part in parts:           # transparent, under the total
+                            ax.fill_between(xf, base, base + part, color=self.fit_color,
+                                            alpha=0.15, linewidth=0)
+                            ax.plot(xf, base + part, color=self.fit_color, linewidth=1.0,
+                                    alpha=0.4)
                     ax.plot(xf, LS.curve(r, xf), color=self.fit_color, linewidth=1.4)
                     bx.plot(*thin(xd, yd - LS.curve(r, xd)), color="0.45", linewidth=0.8)
                     bx.axhline(0, color="0.5", linewidth=0.8, linestyle="--")
@@ -663,6 +950,15 @@ class FitPanel(QtWidgets.QWidget):
             for a in (ax, bx):
                 a.ticklabel_format(axis="x", useOffset=False, style="plain")
                 a.fmt_xdata = lambda v: f"{v:.10g}"
+            start, self._start_xlim = getattr(self, "_start_xlim", None), None
+            if view is None and start is not None and self.spec is not None:
+                x, y = self.spec["x"], self.spec["y"]
+                inside = (x >= start[0]) & (x <= start[1])
+                if inside.sum() >= 2 and (start[0] > x[0] or start[1] < x[-1]):
+                    ax.set_xlim(start)
+                    lo_y, hi_y = float(np.nanmin(y[inside])), float(np.nanmax(y[inside]))
+                    pad = 0.05 * (hi_y - lo_y or 1.0)
+                    ax.set_ylim(lo_y - pad, hi_y + pad)
             if view is not None:
                 ax.set_xlim(view[0])
                 ax.set_ylim(view[1])
