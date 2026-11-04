@@ -17,9 +17,12 @@ tool_finished(panel, commit). Subclasses implement spectrum() -> {key,
 label, x (display unit, sorted), y} or None, and default_save_path().
 """
 
+import html
+
 import numpy as np
 import matplotlib as mpl
 from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
+from matplotlib.ticker import FuncFormatter
 
 import lineshapes as LS
 
@@ -39,6 +42,35 @@ def qenum(owner, enum_name, member):
         return getattr(getattr(owner, enum_name), member)
     except AttributeError:
         return getattr(owner, member)
+
+
+SI_PREFIX = {"p": -12, "n": -9, "\u00b5": -6, "m": -3, "": 0, "k": 3, "M": 6}
+SI_BASE = ("V", "W", "A")
+
+
+def unit_in_label(ax):
+    """Small or large y values: the unit prefix of the label changes ("/ mV"
+    -> "/ nV") or the power of ten goes into the label, instead of a "1e-5"
+    above the axis; the data are not changed (clicks read the true values)."""
+    label = ax.get_ylabel()
+    lo, hi = ax.get_ylim()
+    m = max(abs(lo), abs(hi))
+    if not label or not np.isfinite(m) or m == 0 or 1 <= m < 1000:
+        return
+    q, _, unit = label.partition(" / ")
+    base = unit[-1:] if unit[-1:] in SI_BASE else None
+    prefix = unit[:-1] if base else None
+    e = int(np.floor(np.log10(m)))
+    if base and prefix in SI_PREFIX:
+        e = 3 * (e // 3)                     # engineering steps: m, \u00b5, n...
+        new = SI_PREFIX[prefix] + e
+        names = {v: k for k, v in SI_PREFIX.items()}
+        if new in names:
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 10 ** e:g}"))
+            ax.set_ylabel(f"{q} / {names[new]}{base}")
+            return
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 10 ** e:g}"))
+    ax.set_ylabel(f"{q} / 10$^{{{e}}}$ {unit}".rstrip())
 
 
 def thin(x, y, bins=PLOT_BINS):
@@ -301,32 +333,38 @@ class FitPanel(QtWidgets.QWidget):
         f.addRow(hint)
         lay.addWidget(g)
 
+        # results: shown below the plots by the host (set_below_plot), plots : results = 3 : 1
         g = QtWidgets.QGroupBox("Results")
-        gl = QtWidgets.QVBoxLayout(g)
+        gl = QtWidgets.QHBoxLayout(g)
         self.table = QtWidgets.QTableWidget(0, 0)
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(150)
-        self.table.setMinimumWidth(60)
-        self.table.setSizeAdjustPolicy(qenum(QtWidgets.QAbstractScrollArea, "SizeAdjustPolicy",
-                                             "AdjustIgnored"))
+        self.table.setMinimumHeight(60)
         self.table.setEditTriggers(qenum(QtWidgets.QAbstractItemView, "EditTrigger",
                                          "NoEditTriggers"))
-        gl.addWidget(self.table)
-        self.summary = QtWidgets.QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setTextInteractionFlags(qenum(Qt, "TextInteractionFlag",
-                                                   "TextSelectableByMouse"))
-        gl.addWidget(self.summary)
+        gl.addWidget(self.table, 1)
+        side = QtWidgets.QVBoxLayout()
+        # the fit settings and global results: a two-column table that scrolls
+        self.summary = QtWidgets.QTextBrowser()
+        self.summary.setMinimumWidth(340)
+        self.summary.setMaximumWidth(460)
+        self.summary.setOpenLinks(False)
+        self.summary.setFrameShape(qenum(QtWidgets.QFrame, "Shape", "StyledPanel"))
+        self.summary.setVerticalScrollBarPolicy(qenum(Qt, "ScrollBarPolicy",
+                                                      "ScrollBarAsNeeded"))
+        side.addWidget(self.summary, 1)
         row = QtWidgets.QHBoxLayout()
         b_copy = QtWidgets.QPushButton("Copy")
         b_copy.setToolTip("Copy the results (tab-separated) to the clipboard")
         b_copy.clicked.connect(self.copy_results)
         b_save = QtWidgets.QPushButton("Save…")
+        b_save.setToolTip("Results, fit trace, residuals and individual lines (Processed folder)")
         b_save.clicked.connect(self.save_results)
         row.addWidget(b_copy)
         row.addWidget(b_save)
-        gl.addLayout(row)
-        lay.addWidget(g)
+        side.addLayout(row)
+        gl.addLayout(side)
+        self.below_plot = g
+        g.hide()
 
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
@@ -681,13 +719,22 @@ class FitPanel(QtWidgets.QWidget):
         start = self._warm_start(args)
 
         def job():
-            return LS.fit(xs, ys, peaks, start=start, **args)
+            r = LS.fit(xs, ys, peaks, start=start, **args)
+            m = r["model"]
+            if m.fit_fm:          # an FM deviation the data do not determine makes the
+                j = m.names.index(("shared", LS.FM_NAME))      # other errors meaningless
+                if not r["errors"][j] < abs(r["params"][j]):
+                    plain = LS.fit(xs, ys, peaks, **dict(args, fm=0.0, fit_fm=False))
+                    plain["fm_undetermined"] = (abs(r["params"][j]), r["errors"][j])
+                    return plain
+            return r
         run = getattr(self.host, "run_busy", None)
         try:
             self.result = run("Fitting…", job) if run else job()
             self.result["range"] = (lo, hi)
             self.result["settings"] = args
             self._remember_fit(args)
+            self._noise_away_from_lines(xs, ys)
             self._doppler_check(xs, ys, peaks, args)
             self.status.setText(
                 (getattr(self, "_doppler_note", "") or "") if self.result["success"] else
@@ -750,6 +797,7 @@ class FitPanel(QtWidgets.QWidget):
         for n in names:
             unit = f" ({u})" if n == "Center" or n.startswith("FWHM") else ""
             heads += [n + unit, "±"]
+        heads.append("SNR")
         rows = []
         order = np.argsort([model.value(p, (i, "Center")) for i in range(model.n)])
         for k, i in enumerate(order):
@@ -763,38 +811,100 @@ class FitPanel(QtWidgets.QWidget):
                 else:                            # Doppler width: fixed, from the center
                     c = model.value(p, (i, "Center"))
                     row += [f"{model.doppler * abs(c):.6g}", "Doppler"]
+            snr = self.line_snr(i)
+            row.append(f"{snr:.3g}" if np.isfinite(snr) else "")
             rows.append(row)
         return heads, rows
 
-    def summary_text(self):
+    def _noise_away_from_lines(self, xs, ys):
+        """Noise for the SNR: rms of the residuals (data - fit) over the view,
+        leaving out the full extent of every fitted line (a line badly fitted
+        does not count as noise): +/- 2 FWHM for Gaussian / Blackman-Harris
+        lines, 4 FWHM for Lorentzian wings, plus the FM deviation and the
+        splitting of doublets."""
+        r = self.result
+        model, p = r["model"], r["params"]
+        fm = abs(model.value(p, ("shared", LS.FM_NAME)) if model.fit_fm else model.fm)
+        k = 4.0 if model.base in ("lorentz", "voigt") else 2.0
+        xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+        away = np.ones(xs.size, dtype=bool)
+        for i in range(model.n):
+            x0, _amp, widths, delta, _ratio = model.peak_params(p, i)
+            reach = k * max(abs(w) for w in widths) + 1.5 * fm \
+                + (2 * abs(delta) * 1e-6 * abs(x0) if model.doublet else 0.0)
+            away &= np.abs(xs - x0) > reach
+        res = ys - LS.curve(r, xs)
+        r["noise_away"] = int(away.sum()) >= 20
+        use = res[away] if r["noise_away"] else res
+        r["noise"] = float(np.sqrt(np.mean(use ** 2))) if use.size else np.nan
+        r["noise_points"] = int(use.size)
+
+    def line_snr(self, i):
+        """Signal-to-noise ratio of line i: its amplitude (height of the trace,
+        of the largest lobe for derivatives) over the noise, the rms of the
+        residuals away from all the lines (see _noise_away_from_lines)."""
+        r = self.result
+        noise = r.get("noise", np.nan)
+        amp = r["model"].peak_params(r["params"], i)[1]
+        return abs(amp) / noise if noise and noise > 0 else np.nan
+
+    def summary_items(self):
+        """[(setting, value), ...] describing the fit (shown as a table)."""
         r = self.result
         if r is None:
-            return ""
+            return []
         model, p, err = r["model"], r["params"], r["errors"]
-        parts = [f"{LS.PROFILES[model.profile][0]}, {LS.DERIVATIVES[model.derivative]}, "
-                 f"{r['x'].size} points around the lines (view {r['range'][0]:.8g} – {r['range'][1]:.8g} "
-                 f"{self.unit()}), residual rms {r['rms']:.4g}"]
+        u = self.unit()
+        items = [("Profile", f"{LS.PROFILES[model.profile][0]}, "
+                             f"{LS.DERIVATIVES[model.derivative]}"),
+                 ("Points fitted", f"{r['x'].size} (around the lines)"),
+                 ("View", f"{r['range'][0]:.8g} \u2013 {r['range'][1]:.8g} {u}"),
+                 ("Residual rms", f"{r['rms']:.4g}")]
+        if np.isfinite(r.get("noise", np.nan)):
+            items.append(("Noise (SNR)", f"{r['noise']:.3g}: rms of the residuals, "
+                          f"{r['noise_points']} points "
+                          + ("away from the lines" if r.get("noise_away") else
+                             "(all the view: no point away from the lines, zoom out)")))
         if model.fit_fm:
             j = model.names.index(("shared", LS.FM_NAME))
             k = self._fm_units() or 1.0
             v, e = fmt_pm(abs(p[j]) / k, err[j] / k)
-            parts.append(f"FM deviation (fitted): {v} ± {e} {self.fm_unit.currentText()}"
-                         + (" (not determined by the data: fix it)" if not err[j] < abs(p[j])
-                            else ""))
+            items.append(("FM deviation", f"{v} \u00b1 {e} {self.fm_unit.currentText()} (fitted)"
+                          + (" \u2013 not determined by the data: choose \u201cnone\u201d or "
+                             "fix it" if not err[j] < abs(p[j]) else "")))
         elif model.fm:
-            parts.append(f"FM deviation: {model.fm / (self._fm_units() or 1.0):g} "
-                         f"{self.fm_unit.currentText()} (fixed)")
+            items.append(("FM deviation", f"{model.fm / (self._fm_units() or 1.0):g} "
+                                          f"{self.fm_unit.currentText()} (fixed)"))
+        elif r.get("fm_undetermined"):
+            k = self._fm_units() or 1.0
+            v, e = fmt_pm(r["fm_undetermined"][0] / k, r["fm_undetermined"][1] / k)
+            items.append(("FM deviation", f"not determined by the data ({v} \u00b1 {e} "
+                          f"{self.fm_unit.currentText()}): lines fitted without modulation"))
+        else:
+            items.append(("FM deviation", "none (pure profile derivative)"
+                          if model.derivative else "\u2013"))
         for name in ("offset", "slope"):
             if ("baseline", name) in model.names:
                 j = model.names.index(("baseline", name))
                 v, e = fmt_pm(p[j], err[j])
-                parts.append(f"baseline {name}: {v} ± {e}")
+                items.append((f"Baseline {name}", f"{v} \u00b1 {e}"))
         if model.same:
-            parts.append("same width for all peaks")
+            items.append(("Widths", "same for all peaks"))
         if model.doppler:
-            parts.append(f"Gaussian FWHM = Doppler width (M = {self.mass.value():g} u, "
-                         f"T = {self.temp.value():g} K)")
-        return "; ".join(parts)
+            items.append(("Gaussian FWHM", f"Doppler width (M = {self.mass.value():g} u, "
+                                           f"T = {self.temp.value():g} K)"))
+        return items
+
+    def summary_html(self):
+        rows = "".join(
+            f"<tr><td style='padding:1px 8px 1px 0; white-space:nowrap; vertical-align:top'>"
+            f"<b>{html.escape(k)}</b></td><td style='padding:1px 0'>{html.escape(v)}</td></tr>"
+            for k, v in self.summary_items())
+        return f"<table cellspacing='0'>{rows}</table>"
+
+    def summary_text(self):
+        """One line (copied and saved with the results)."""
+        return "; ".join(f"{k}: {v}" for k, v in self.summary_items())
 
     def _show_table(self):
         heads, rows = self.result_rows()
@@ -814,7 +924,7 @@ class FitPanel(QtWidgets.QWidget):
             for j, text in enumerate(row):
                 t.setItem(i, j + 1, QtWidgets.QTableWidgetItem(text))
         t.resizeColumnsToContents()
-        self.summary.setText(self.summary_text() if self.result is not None else
+        self.summary.setHtml(self.summary_html() if self.result is not None else
                              "Click on the peaks in the plot." if self.active else "")
 
     def remove_line(self, row):
@@ -944,8 +1054,10 @@ class FitPanel(QtWidgets.QWidget):
                     ax.text(0.5, 0.95, self._message, transform=ax.transAxes, ha="center",
                             va="top", color=self.fit_color,
                             bbox=dict(facecolor="white", edgecolor=self.fit_color, alpha=0.9))
-            ax.set_ylabel("Intensity")
-            bx.set_ylabel("Residuals")
+            unit = (self.spec or {}).get("yunit")
+            unit = unit if unit and unit != "arb. u." else ""
+            ax.set_ylabel("Intensity" + (f" / {unit}" if unit else ""))
+            bx.set_ylabel("Residuals" + (f" / {unit}" if unit else ""))
             bx.set_xlabel(self.host.xlabel() if hasattr(self.host, "xlabel") else "")
             for a in (ax, bx):
                 a.ticklabel_format(axis="x", useOffset=False, style="plain")
@@ -967,6 +1079,8 @@ class FitPanel(QtWidgets.QWidget):
                 if res.size:
                     span = float(np.nanmax(np.abs(res))) or 1.0
                     bx.set_ylim(-1.1 * span, 1.1 * span)
+            for a in (ax, bx):          # unit prefix (or power of ten) in the label
+                unit_in_label(a)
         self.host.canvas.draw_idle()
         if self._xlim_cid is not None:
             try:

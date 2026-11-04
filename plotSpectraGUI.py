@@ -214,6 +214,7 @@ KIND_QUANTITY = {
     "simulation": ("Simulated intensity", None),
 }
 ARB = "arb. u."
+DFG_YUNIT = "mV"                  # intensity of DFG scans without a unit in the header
 Y_UNITS = [ARB, "V", "mV", "\u00b5V", "nV", "dB", "dBm"]   # choices for a file's y unit
 # catalog intensity units: Pickett (SPCAT .cat/.mrg) and HITRAN (.par)
 CATALOG_UNIT = {".cat": "nm$^2$ MHz", ".mrg": "nm$^2$ MHz",
@@ -1011,6 +1012,9 @@ class DataFile:
         elif self.columns:
             q, u = self.column(self.ycol)[1:3]
             u = normalize_unit(u)
+            if self.kind == "dfg" and not u and not re.search(r"time|temp|freq", q or "",
+                                                              re.IGNORECASE):
+                u = DFG_YUNIT            # the lock-in signal of the DFG scans, in mV
         elif self.kind == "simulation":
             q = getattr(self, "sim_quantity", q)
         return q, (self.yunit or u)
@@ -3261,7 +3265,8 @@ class LineFitPanel(FitPanel):
         y = np.asarray(main_series(f)[0], dtype=float)
         order = np.argsort(x, kind="stable")
         ok = np.isfinite(x[order]) & np.isfinite(y[order])
-        return {"key": f.path, "label": f.label, "x": x[order][ok], "y": y[order][ok]}
+        return {"key": f.path, "label": f.label, "x": x[order][ok], "y": y[order][ok],
+                "yunit": main_series(f)[1]}
 
     def default_save_path(self):
         if self.file is None:
@@ -4145,7 +4150,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.mpl_connect("button_release_event", self._on_mouse_release)
         rv.addWidget(self.canvas, 1)
         rv.addWidget(self.nav)
-        splitter.addWidget(right)
+        # below the plots: the results of a tool tab (fit table), plots : results = 3 : 1
+        self.plot_split = QtWidgets.QSplitter(qenum(Qt, "Orientation", "Vertical"))
+        self.plot_split.addWidget(right)
+        self.below_plot = QtWidgets.QWidget()
+        self._below_layout = QtWidgets.QVBoxLayout(self.below_plot)
+        self._below_layout.setContentsMargins(4, 0, 4, 4)
+        self.plot_split.addWidget(self.below_plot)
+        self.plot_split.setStretchFactor(0, 3)
+        self.plot_split.setStretchFactor(1, 1)
+        self.plot_split.setChildrenCollapsible(False)
+        self.below_plot.hide()
+        self._below_widget = None
+        splitter.addWidget(self.plot_split)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([360, 940])
@@ -4625,6 +4642,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def _files_signature(self):
         return tuple(id(f) for f in self.files)
 
+    def set_below_plot(self, widget):
+        """Show `widget` (a tool's results) below the plots, 3 : 1, or nothing (None)."""
+        if widget is self._below_widget:
+            self.below_plot.setVisible(widget is not None)
+            return
+        if self._below_widget is not None:
+            self._below_layout.removeWidget(self._below_widget)
+            self._below_widget.hide()
+        self._below_widget = widget
+        if widget is None:
+            self.below_plot.hide()
+            return
+        self._below_layout.addWidget(widget)
+        widget.show()
+        self.below_plot.show()
+        h = sum(self.plot_split.sizes()) or self.plot_split.height()
+        if h > 0:
+            self.plot_split.setSizes([3 * h // 4, h - 3 * h // 4])
+
     def _open_panel(self, panel):
         panel.open()
         panel._files_sig = self._files_signature()
@@ -4636,12 +4672,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.act_shift.setChecked(False)
                 self.toggle_shift_mode()
             self.tool = panel
+            self.set_below_plot(getattr(panel, "below_plot", None))
             if not panel.active or panel._files_sig != self._files_signature():
                 self._open_panel(panel)
             else:
                 panel.draw()
         elif self.tool is not None:     # back to the normal plot (the tool keeps its state)
             self.tool = None
+            self.set_below_plot(None)
             self.redraw()
 
     def open_tool(self, panel):
@@ -4676,6 +4714,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         panel.close_tool()
         self.tool = None
+        self.set_below_plot(None)
         self.left_tabs.blockSignals(True)
         self.left_tabs.setCurrentIndex(0)
         index = next(i for i, p in self.tool_tabs.items() if p is panel)

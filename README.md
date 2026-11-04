@@ -67,8 +67,9 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   fitted; Gaussian width optionally fixed to the Doppler width (mass and
   temperature of the molecule); all lines in the same direction (close
   doublets). Click on the peaks to fit them (each line can be removed from the
-  table); results, fit trace, residuals and individual lines saved in
-  `Processed/`.
+  table); results below the plots, with the SNR of each line (amplitude over
+  the rms of the residuals away from the lines); results, fit trace, residuals
+  and individual lines saved in `Processed/`. DFG intensities default to mV.
 
 ## Calibration references
 
