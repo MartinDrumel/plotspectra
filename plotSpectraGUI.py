@@ -3272,7 +3272,7 @@ class LineFitPanel(FitPanel):
         if self.file is None:
             return "fit_results.txt"
         stem = os.path.splitext(os.path.basename(self.file.path))[0]
-        return os.path.join(processed_dir(self.file.path), f"{stem}_fit.txt")
+        return os.path.join(processed_dir(self.file.path), f"{stem}_fit_{self.range_tag()}.txt")
 
     def default_fm(self):
         """DFG scans (and files made from them: reordered, smoothed...): no FM

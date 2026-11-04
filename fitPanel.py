@@ -400,7 +400,16 @@ class FitPanel(QtWidgets.QWidget):
         raise NotImplementedError
 
     def default_save_path(self):
-        return "fit_results.txt"
+        return f"fit_{self.range_tag()}.txt"
+
+    def range_tag(self):
+        """Spectral range of the fit for the file names, e.g. 254.598-254.6693cm-1."""
+        r = self.result
+        if r is None or "range" not in r:
+            return ""
+        lo, hi = r["range"]
+        unit = self.unit().replace("\u00b5", "u").replace("/", "")
+        return f"{lo:.8g}-{hi:.8g}{unit}"
 
     def header_fm_hz(self):
         """FM deviation (Hz) written in the header of the file, or None."""
@@ -959,7 +968,9 @@ class FitPanel(QtWidgets.QWidget):
         heads, rows = self.result_rows()
         if not rows:
             return ""
-        lines = [f"# Line profile fit of {self.spec['label']}", f"# {self.summary_text()}",
+        lo, hi = self.result.get("range", (np.nan, np.nan))
+        lines = [f"# Line profile fit of {self.spec['label']}, {lo:.10g} - {hi:.10g} "
+                 f"{self.unit()}", f"# {self.summary_text()}",
                  "\t".join(heads)]
         lines += ["\t".join(r) for r in rows]
         heads2, rows2 = self.paren_rows()
@@ -1004,9 +1015,9 @@ class FitPanel(QtWidgets.QWidget):
             self.status.setText("Results copied.")
 
     def save_results(self):
-        """The results (table), and the fit trace and the residuals over the
-        whole spectrum, and each line alone: 4 files, by default in the Processed
-        folder."""
+        """The results (table), the fit trace, the residuals and each line
+        alone over the spectral range of the fit (the view when it was done):
+        4 files named after that range, by default in the Processed folder."""
         text = self.results_text()
         if not text:
             self.status.setText("Nothing to save: fit some peaks first.")
@@ -1019,17 +1030,18 @@ class FitPanel(QtWidgets.QWidget):
         import os
         root, ext = os.path.splitext(path)
         ext = ext or ".txt"
-        if root.endswith("_fit"):
-            root = root[:-4]
-        paths = [root + "_fit" + ext, root + "_fit_trace" + ext, root + "_fit_residuals" + ext,
-                 root + "_fit_lines" + ext]
+        paths = [root + ext, root + "_trace" + ext, root + "_residuals" + ext,
+                 root + "_lines" + ext]
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             with open(paths[0], "w", encoding="utf-8") as fh:
                 fh.write(text)
-            x, y = self.spec["x"], self.spec["y"]
+            lo, hi = self.result["range"]           # only the range of the fit
+            inside = (self.spec["x"] >= lo) & (self.spec["x"] <= hi)
+            x, y = self.spec["x"][inside], self.spec["y"][inside]
             fit = LS.curve(self.result, x)
-            head = [f"# Line profile fit of {self.spec['label']}", f"# {self.summary_text()}"]
+            head = [f"# Line profile fit of {self.spec['label']}, {lo:.10g} - {hi:.10g} "
+                    f"{self.unit()}", f"# {self.summary_text()}"]
             for p_, col, name in ((paths[1], fit, "fit"), (paths[2], y - fit, "residual")):
                 np.savetxt(p_, np.column_stack([x, col]), fmt="%.12g", delimiter="\t",
                            header="\n".join(h[2:] for h in head)
