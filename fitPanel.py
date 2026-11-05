@@ -244,11 +244,28 @@ class FitPanel(QtWidgets.QWidget):
         g = QtWidgets.QGroupBox("Fit")
         f = QtWidgets.QFormLayout(g)
         self.baseline = QtWidgets.QComboBox()
-        for key, label in (("none", "none"), ("constant", "constant"), ("linear", "linear")):
+        for key, label in (("none", "none"), ("constant", "constant"), ("linear", "linear"),
+                           ("spline", "spline")):
             self.baseline.addItem(label, key)
         self.baseline.setCurrentIndex(1)
-        self.baseline.currentIndexChanged.connect(lambda _i: self.refit())
-        f.addRow("Baseline:", self.baseline)
+        self.baseline.setToolTip("Spline: a natural cubic spline through nodes equally spaced "
+                                 "over the view, their values fitted with the lines (all the "
+                                 "points of the view are then fitted)")
+        self.baseline.currentIndexChanged.connect(
+            lambda _i: (self._spline_enable(), self.refit()))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.baseline, 1)
+        self.spline_n = QtWidgets.QSpinBox()
+        self.spline_n.setRange(2, 50)
+        self.spline_n.setValue(LS.SPLINE_NODES)
+        self.spline_n.setSuffix(" nodes")
+        self.spline_n.setKeyboardTracking(False)
+        self.spline_n.setToolTip("Nodes of the spline baseline, equally spaced over the view "
+                                 "(more nodes: a baseline that bends more; keep them well "
+                                 "apart compared with the lines)")
+        self.spline_n.valueChanged.connect(lambda _v: self.refit())
+        row.addWidget(self.spline_n)
+        f.addRow("Baseline:", row)
         self.same = QtWidgets.QCheckBox("Same width for all peaks")
         self.same.toggled.connect(lambda _v: self.refit())
         f.addRow(self.same)
@@ -342,6 +359,34 @@ class FitPanel(QtWidgets.QWidget):
                                    "they are also saved with the results")
         self.show_lines.toggled.connect(lambda _v: self.draw(keep_view=True))
         f.addRow(self.show_lines)
+        # where the noise of the SNR is measured (on the residuals: a blue box there)
+        self._noise_win = None           # (lo, hi) set by the user; None: automatic
+        self._noise_selector = None
+        row = QtWidgets.QHBoxLayout()
+        self.noise_lo, self.noise_hi = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
+        for sb in (self.noise_lo, self.noise_hi):
+            sb.setDecimals(6)
+            sb.setRange(-1e12, 1e12)
+            sb.setKeyboardTracking(False)
+            sb.setMinimumWidth(60)
+            sb.valueChanged.connect(lambda _v: self._noise_spin_changed())
+            row.addWidget(sb, 1)
+        b_sel = QtWidgets.QPushButton("Select")
+        b_sel.setToolTip("Drag on the residuals plot to choose where the noise is measured")
+        b_sel.clicked.connect(self.select_noise_window)
+        b_auto = QtWidgets.QPushButton("Auto")
+        b_auto.setToolTip("The longest stretch of the view away from all the lines")
+        b_auto.clicked.connect(lambda: self.set_noise_window(None))
+        for b in (b_sel, b_auto):
+            b.setMaximumWidth(70)
+            row.addWidget(b)
+        self.noise_label = QtWidgets.QLabel("Noise window (SNR):")
+        self.noise_label.setToolTip(
+            "The noise of the SNR is the rms of the residuals in this window (blue box on "
+            "the residuals plot), the full extent of the lines left out. Choose a quiet "
+            "part: residual oscillations next to the lines would overestimate it.")
+        f.addRow(self.noise_label)
+        f.addRow(row)
         hint = QtWidgets.QLabel("Zoom on the lines, then click on each peak (right click: "
                                 "remove the nearest), also with the zoom tool on: a click "
                                 "picks, a drag zooms. The fit uses the points in view "
@@ -394,6 +439,7 @@ class FitPanel(QtWidgets.QWidget):
         lay.addStretch()
         self._profile_changed(refit=False)
         self._fm_enable()
+        self._spline_enable()
 
     # ------------------------------------------------------------- host interface
     def spectrum(self):
@@ -512,6 +558,7 @@ class FitPanel(QtWidgets.QWidget):
         self.spec = self.spectrum()
         self.peaks, self.result, self._view = [], None, None
         self._warm = None
+        self._noise_win = None           # a new spectrum: automatic noise window
         self.active = True
         self.status.setText("")
         if self.spec is None:
@@ -641,6 +688,13 @@ class FitPanel(QtWidgets.QWidget):
                 f"linewidth...). Choose the Voigt profile: Gaussian = Doppler, Lorentzian "
                 f"fitted.")
 
+    def _spline_enable(self):
+        self.spline_n.setVisible(self.baseline.currentData() == "spline")
+
+    def baseline_value(self):
+        b = self.baseline.currentData()
+        return f"spline{self.spline_n.value()}" if b == "spline" else b
+
     def default_fm(self):
         """(value, unit index) of the FM deviation of a file without it in its
         header (subclasses: e.g. DFG scans), or None."""
@@ -737,12 +791,17 @@ class FitPanel(QtWidgets.QWidget):
         args = dict(profile=self.profile.currentData(),
                     derivative=self.derivative.currentData(),
                     width=None if self.auto_width.isChecked() else self.width.value(),
-                    same_width=self.same.isChecked(), baseline=self.baseline.currentData(),
+                    same_width=self.same.isChecked(), baseline=self.baseline_value(),
                     free_ratio=self.free_ratio.isChecked(), delta_ppm=self.delta.value(),
                     center_window=self.center_window.value(),
                     levels=[p[1] for p in self.peaks], fm=self.fm_value(),
                     fit_fm=self.fm_mode_key() == "fitted" and self.fm_value() > 0,
                     direction=self.direction.currentData(), doppler=self.doppler_value())
+        if args["width"] and args["width"] > 0.2 * (hi - lo):   # e.g. a wrong unit
+            args["width"] = None
+            self._message = (f"The starting FWHM ({self.width.value():g} {self.unit()}) is "
+                             f"wider than a fifth of the view: estimated from the data "
+                             f"instead (check the unit of the file)")
         xs, ys, peaks = x[sel], y[sel], [p[0] for p in self.peaks]
         start = self._warm_start(args)
 
@@ -762,10 +821,11 @@ class FitPanel(QtWidgets.QWidget):
             self.result["range"] = (lo, hi)
             self.result["settings"] = args
             self._remember_fit(args)
-            self._noise_away_from_lines(xs, ys)
+            self._noise_away_from_lines()
             self._doppler_check(xs, ys, peaks, args)
+            notes = [n for n in (self._message, getattr(self, "_doppler_note", "")) if n]
             self.status.setText(
-                (getattr(self, "_doppler_note", "") or "") if self.result["success"] else
+                " ".join(notes) if self.result["success"] else
                 f"The fit did not converge: {self.result['message']}")
         except ValueError as e:
             self.result = None
@@ -844,28 +904,106 @@ class FitPanel(QtWidgets.QWidget):
             rows.append(row)
         return heads, rows
 
-    def _noise_away_from_lines(self, xs, ys):
-        """Noise for the SNR: rms of the residuals (data - fit) over the view,
-        leaving out the full extent of every fitted line (a line badly fitted
-        does not count as noise): +/- 2 FWHM for Gaussian / Blackman-Harris
-        lines, 4 FWHM for Lorentzian wings, plus the FM deviation and the
-        splitting of doublets."""
+    def _line_extents(self):
+        """[(center, half extent)] of the fitted lines: +/- 2 FWHM (Gaussian,
+        Blackman-Harris), 4 FWHM (Lorentzian wings), plus the FM deviation and
+        the splitting of doublets."""
         r = self.result
         model, p = r["model"], r["params"]
         fm = abs(model.value(p, ("shared", LS.FM_NAME)) if model.fit_fm else model.fm)
         k = 4.0 if model.base in ("lorentz", "voigt") else 2.0
-        xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
-        away = np.ones(xs.size, dtype=bool)
+        out = []
         for i in range(model.n):
             x0, _amp, widths, delta, _ratio = model.peak_params(p, i)
-            reach = k * max(abs(w) for w in widths) + 1.5 * fm \
-                + (2 * abs(delta) * 1e-6 * abs(x0) if model.doublet else 0.0)
-            away &= np.abs(xs - x0) > reach
-        res = ys - LS.curve(r, xs)
-        r["noise_away"] = int(away.sum()) >= 20
-        use = res[away] if r["noise_away"] else res
+            out.append((x0, k * max(abs(w) for w in widths) + 1.5 * fm
+                        + (2 * abs(delta) * 1e-6 * abs(x0) if model.doublet else 0.0)))
+        return out
+
+    def _noise_away_from_lines(self, xs=None, ys=None):
+        """Noise for the SNR: standard deviation of the residuals (data - fit)
+        in the noise window, i.e. their rms about their mean (an offset of the
+        baseline, not well fitted away from the lines, is not noise), the full
+        extent of every line left out (a line badly fitted does not count as
+        noise). The window is the user's (Select, or the
+        fields), else the longest stretch of the view away from all lines."""
+        r = self.result
+        if r is None or self.spec is None:
+            return
+        x, y = self.spec["x"], self.spec["y"]
+        extents = self._line_extents()
+
+        def away_of(xx):
+            m = np.ones(xx.size, dtype=bool)
+            for c, h in extents:
+                m &= np.abs(xx - c) > h
+            return m
+        if self._noise_win is None:              # automatic: the longest free stretch
+            lo, hi = r.get("range", (x[0], x[-1]))
+            xv = x[(x >= lo) & (x <= hi)]
+            free = away_of(xv)
+            win = None
+            if free.any():
+                idx = np.nonzero(free)[0]
+                runs = np.split(idx, np.nonzero(np.diff(idx) > 1)[0] + 1)
+                best = max(runs, key=len)
+                if best.size >= 20:
+                    win = (float(xv[best[0]]), float(xv[best[-1]]))
+            if win is None:
+                win = (float(lo), float(hi))
+            r["noise_auto"] = True
+        else:
+            win = tuple(sorted(self._noise_win))
+            r["noise_auto"] = False
+        inw = (x >= win[0]) & (x <= win[1])
+        xw, yw = x[inw], y[inw]
+        res = yw - LS.curve(r, xw) if xw.size else np.array([])
+        free = away_of(xw)
+        r["noise_away"] = int(free.sum()) >= 20
+        use = res[free] if r["noise_away"] else res
+        if use.size:           # about their mean: an offset of the baseline is not noise
+            use = use - use.mean()
+        r["noise_window"] = win
         r["noise"] = float(np.sqrt(np.mean(use ** 2))) if use.size else np.nan
         r["noise_points"] = int(use.size)
+        for sb, v in ((self.noise_lo, win[0]), (self.noise_hi, win[1])):
+            sb.blockSignals(True)
+            sb.setValue(v)
+            sb.blockSignals(False)
+
+    def set_noise_window(self, win):
+        """Noise window (lo, hi) in the plot unit, or None (automatic): the
+        noise and the SNR are computed again (no new fit)."""
+        self._noise_win = None if win is None else tuple(sorted(map(float, win)))
+        if self.result is not None:
+            self._noise_away_from_lines()
+            self._show_table()
+            self.draw(keep_view=True)
+
+    def _noise_spin_changed(self):
+        lo, hi = self.noise_lo.value(), self.noise_hi.value()
+        if hi > lo:
+            self.set_noise_window((lo, hi))
+
+    def select_noise_window(self):
+        """Drag on the residuals plot: the noise window."""
+        axes = self.host.figure.axes
+        if self.result is None or len(axes) < 2:
+            self.status.setText("Fit some lines first.")
+            return
+        nav = getattr(self.host, "nav", None)
+        mode = str(getattr(nav, "mode", "") or "")
+        if nav is not None and mode:              # the zoom / pan tool would take the drag
+            (nav.zoom if "zoom" in mode else nav.pan)()
+        from matplotlib.widgets import SpanSelector
+
+        def done(lo, hi):
+            self._noise_selector = None
+            self.status.setText("")
+            if hi > lo:
+                self.set_noise_window((lo, hi))
+        self._noise_selector = SpanSelector(axes[1], done, "horizontal", useblit=False,
+                                            props=dict(alpha=0.2, facecolor="tab:blue"))
+        self.status.setText("Drag on the residuals plot to choose the noise window.")
 
     def line_snr(self, i):
         """Signal-to-noise ratio of line i: its amplitude (height of the trace,
@@ -885,14 +1023,18 @@ class FitPanel(QtWidgets.QWidget):
         u = self.unit()
         items = [("Profile", f"{LS.PROFILES[model.profile][0]}, "
                              f"{LS.DERIVATIVES[model.derivative]}"),
-                 ("Points fitted", f"{r['x'].size} (around the lines)"),
+                 ("Points fitted", f"{r['x'].size} "
+                                   + ("(all the view)" if model.spline_n else "(around the lines)")),
                  ("View", f"{r['range'][0]:.8g} \u2013 {r['range'][1]:.8g} {u}"),
                  ("Residual rms", f"{r['rms']:.4g}")]
         if np.isfinite(r.get("noise", np.nan)):
-            items.append(("Noise (SNR)", f"{r['noise']:.3g}: rms of the residuals, "
-                          f"{r['noise_points']} points "
-                          + ("away from the lines" if r.get("noise_away") else
-                             "(all the view: no point away from the lines, zoom out)")))
+            w = r.get("noise_window", (np.nan, np.nan))
+            items.append(("Noise (SNR)", f"{r['noise']:.3g}: standard deviation of the "
+                          f"residuals, "
+                          f"{r['noise_points']} points in {w[0]:.8g} \u2013 {w[1]:.8g} "
+                          f"{u} ({'automatic' if r.get('noise_auto') else 'chosen'}, blue box)"
+                          + ("" if r.get("noise_away") else
+                             ", lines included: too few points away from them")))
         if model.fit_fm:
             j = model.names.index(("shared", LS.FM_NAME))
             k = self._fm_units() or 1.0
@@ -916,6 +1058,9 @@ class FitPanel(QtWidgets.QWidget):
                 j = model.names.index(("baseline", name))
                 v, e = fmt_pm(p[j], err[j])
                 items.append((f"Baseline {name}", f"{v} \u00b1 {e}"))
+        if model.spline_n:
+            items.append(("Baseline", f"cubic spline through {model.spline_n} nodes "
+                                      f"({r['x'].size} points of the view fitted)"))
         if model.same:
             items.append(("Widths", "same for all peaks"))
         if model.doppler:
@@ -1113,8 +1258,11 @@ class FitPanel(QtWidgets.QWidget):
                             ax.plot(xf, base + part, color=self.fit_color, linewidth=1.0,
                                     alpha=0.4)
                     ax.plot(xf, LS.curve(r, xf), color=self.fit_color, linewidth=1.4)
+                    win = r.get("noise_window")
+                    if win is not None:             # where the noise is measured
+                        bx.axvspan(win[0], win[1], color="tab:blue", alpha=0.15,
+                                   linewidth=0, zorder=0)
                     bx.plot(*thin(xd, yd - LS.curve(r, xd)), color="0.45", linewidth=0.8)
-                    bx.axhline(0, color="0.5", linewidth=0.8, linestyle="--")
                     centers = [r["model"].value(r["params"], (i, "Center"))
                                for i in range(r["model"].n)]
                     for c in centers:

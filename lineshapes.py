@@ -114,6 +114,7 @@ LINE_REACH = {"gauss": 10.0, "bh": 40.0, "lorentz": 200.0, "voigt": 200.0}
 FULL_NFEV = 2000         # evaluations of a fit
 SCAN_NFEV = 150          # ... of each start of a fitted FM deviation (the best is refined)
 _MAX_NFEV = FULL_NFEV
+SPLINE_NODES = 5         # nodes of a spline baseline (default)
 LOCAL_WINDOW = 2.5       # data fitted: +/- LOCAL_WINDOW x FWHM around each line
 FM_NAME = "FM deviation"            # centers within +/- this x the starting FWHM of the click
 
@@ -230,8 +231,15 @@ class Model:
         self.fm = float(fm or 0.0) if derivative else 0.0
         self.fit_fm = bool(fit_fm) and derivative in (1, 2)
         self.names = []
-        nb = {"none": 0, "constant": 1, "linear": 2}[baseline]
-        self.names += [("baseline", "offset"), ("baseline", "slope")][:nb]
+        # baseline: none, constant, linear, or "splineN": a natural cubic spline
+        # through N nodes equally spaced over the fitted points (their values fitted)
+        self.spline_n = spline_nodes(baseline)
+        self.knots = None                 # positions of the nodes (set by _fit)
+        if self.spline_n:
+            self.names += [("baseline", f"node {j + 1}") for j in range(self.spline_n)]
+        else:
+            nb = {"none": 0, "constant": 1, "linear": 2}[baseline]
+            self.names += [("baseline", "offset"), ("baseline", "slope")][:nb]
         if self.fit_fm:
             self.names.append(("shared", FM_NAME))
         if same_width:
@@ -264,6 +272,11 @@ class Model:
             ratio
 
     def baseline_curve(self, x, p, xref=0.0):
+        x = np.asarray(x, dtype=float)
+        if self.spline_n:
+            nodes = np.array([self.value(p, ("baseline", f"node {j + 1}"))
+                              for j in range(self.spline_n)])
+            return _spline_basis(self.knots, x) @ nodes
         y = np.zeros_like(x, dtype=float)
         if self.baseline != "none":
             y = y + self.value(p, ("baseline", "offset"))
@@ -278,11 +291,7 @@ class Model:
         return line(x, self.profile, self.derivative, x0, amp, widths, delta, ratio, abs(fm))
 
     def evaluate(self, x, p, xref=0.0):
-        y = np.zeros_like(x, dtype=float)
-        if self.baseline != "none":
-            y = y + self.value(p, ("baseline", "offset"))
-        if self.baseline == "linear":
-            y = y + self.value(p, ("baseline", "slope")) * (x - xref)
+        y = np.array(self.baseline_curve(x, p, xref), dtype=float)
         fm = abs(self.value(p, ("shared", FM_NAME)) if self.fit_fm else self.fm)
         # each line only near its center (beyond, a Gaussian is zero and the
         # Lorentzian wings are below 1e-4 of the height): fits of many lines
@@ -544,6 +553,8 @@ def _fit_once(x, y, centers, profile="gauss", derivative=0, width=None, same_wid
     names = BASE[PROFILES[profile][1]][1]
     split = 2 * delta_ppm * 1e-6 * max(abs(r) for r in refs) if PROFILES[profile][2] else 0.0
     def local(widths):
+        if spline_nodes(baseline):          # a spline needs the points between the lines
+            return np.ones(x_.size, dtype=bool)
         m = np.zeros(x_.size, dtype=bool)
         for ref, w in zip(refs, widths):
             m |= np.abs(x_ - ref) <= LOCAL_WINDOW * w + split + 3 * step + 1.5 * fm_now
@@ -672,6 +683,10 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
                   fm, fit_fm, doppler)
     if x.size < len(model.names) + 2:
         raise ValueError("Not enough points in the view for this fit: zoom out a little.")
+    if model.spline_n:                  # nodes equally spaced over the fitted points
+        model.knots = np.linspace(float(x.min()), float(x.max()), model.spline_n)
+        x_sorted = np.sort(x)
+        y_sorted = y[np.argsort(x)]
     xref = float(np.mean(x))
     base0 = float(np.median(y))
     step = float(np.median(np.abs(np.diff(x)))) or 1e-12
@@ -683,6 +698,11 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
             g = start[key]
         elif name == "offset":
             g = base0
+        elif name.startswith("node "):     # spline: median of the data around the node
+            k = int(name[5:]) - 1
+            h = (model.knots[-1] - model.knots[0]) / max(model.spline_n - 1, 1) / 2
+            near = np.abs(x_sorted - model.knots[k]) <= h
+            g = float(np.median(y_sorted[near])) if near.any() else base0
         elif name == "slope":
             g = 0.0
         elif name == "Center":
@@ -753,6 +773,37 @@ def _fit(x, y, centers, profile, derivative, width, same_width, baseline, free_r
             "residuals": y - fitted, "rms": float(np.sqrt(np.mean((y - fitted) ** 2))),
             "success": bool(res.success), "message": res.message, "xref": xref,
             "values": dict(zip(model.names, p))}
+
+
+def spline_nodes(baseline):
+    """Number of nodes of a spline baseline ("spline5" -> 5), else 0."""
+    if isinstance(baseline, str) and baseline.startswith("spline"):
+        try:
+            return max(2, int(baseline[6:] or SPLINE_NODES))
+        except ValueError:
+            return SPLINE_NODES
+    return 0
+
+
+_BASIS = {}
+
+
+def _spline_basis(knots, x):
+    """Matrix B (len(x) x len(knots)): the natural cubic spline through node
+    values v at the knots is B @ v (constant beyond the first and last knot).
+    Cached for the X points of the fit (evaluated at every step)."""
+    x = np.asarray(x, dtype=float)
+    key = (tuple(np.round(knots, 12)), x.size, float(x[0]) if x.size else 0.0,
+           float(x[-1]) if x.size else 0.0)
+    b = _BASIS.get(key)
+    if b is None:
+        from scipy.interpolate import CubicSpline
+        xc = np.clip(x, knots[0], knots[-1])
+        b = CubicSpline(knots, np.eye(len(knots)), bc_type="natural")(xc)
+        if len(_BASIS) > 50:
+            _BASIS.clear()
+        _BASIS[key] = b
+    return b
 
 
 def _line_tail(model):

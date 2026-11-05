@@ -214,7 +214,7 @@ KIND_QUANTITY = {
     "simulation": ("Simulated intensity", None),
 }
 ARB = "arb. u."
-DFG_YUNIT = "mV"                  # intensity of DFG scans without a unit in the header
+DFG_YUNIT = "\u00b5V"              # intensity of DFG scans without a unit in the header
 Y_UNITS = [ARB, "V", "mV", "\u00b5V", "nV", "dB", "dBm"]   # choices for a file's y unit
 # catalog intensity units: Pickett (SPCAT .cat/.mrg) and HITRAN (.par)
 CATALOG_UNIT = {".cat": "nm$^2$ MHz", ".mrg": "nm$^2$ MHz",
@@ -288,8 +288,38 @@ def detect_kind(path):
     return None
 
 
+UNITS_LINE = re.compile(r"\[PlotSpectra\] Units: x ([^,\s]+)(?:, y (.+))?")
+
+
+def header_units(path):
+    """(x unit, y unit) written by PlotSpectra in a file it saved, else (None, None)."""
+    try:
+        header, history = M.header_lines(path)
+    except (OSError, UnicodeDecodeError):
+        return None, None
+    for ln in reversed(history + header):
+        m = UNITS_LINE.search(ln)
+        if m:
+            return m.group(1), (m.group(2) or "").strip() or None
+    return None, None
+
+
+def units_header(header, f):
+    """The header of a file written by PlotSpectra, with its units (read back
+    when the file is loaded again): '## [PlotSpectra] Units: x cm-1, y uV'."""
+    header = [ln for ln in header if not UNITS_LINE.search(ln)]
+    yu = None if f.kind == "amfm" else main_series(f)[1]
+    line = f"{M.HISTORY} Units: x {f.unit}" + (f", y {yu}" if yu and yu != ARB else "")
+    return header + [line]
+
+
 def default_unit(path, kind):
-    """FT-IR files and HITRAN .par catalogs are in cm-1, everything else in MHz."""
+    """The unit written by PlotSpectra in the file, else: FT-IR files and
+    HITRAN .par catalogs in cm-1, everything else in MHz."""
+    if kind != "catalog":
+        xu, _yu = header_units(path)
+        if xu in UNITS:
+            return xu
     if kind in KIND_UNIT:
         return KIND_UNIT[kind]
     return "cm-1" if os.path.splitext(path)[1].lower() == ".par" else "MHz"
@@ -1014,10 +1044,17 @@ class DataFile:
             u = normalize_unit(u)
             if self.kind == "dfg" and not u and not re.search(r"time|temp|freq", q or "",
                                                               re.IGNORECASE):
-                u = DFG_YUNIT            # the lock-in signal of the DFG scans, in mV
+                u = DFG_YUNIT            # the lock-in signal of the DFG scans, in µV
         elif self.kind == "simulation":
             q = getattr(self, "sim_quantity", q)
+        if not self.yunit and (not u or u == ARB) and self.kind != "amfm":
+            u = self._header_yunit() or u       # written by PlotSpectra in the file
         return q, (self.yunit or u)
+
+    def _header_yunit(self):
+        if not hasattr(self, "_hy"):
+            self._hy = header_units(self.path)[1]
+        return self._hy
 
     def series(self):
         """[(channel name or None, intensity array), ...] to plot for this file."""
@@ -4775,7 +4812,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     if f.kind == "amfm" and "X1" in ch else ["I"]
                 try:
                     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-                    M.write_table(path, header, from_mhz(x, f.unit), ch, names)
+                    M.write_table(path, units_header(header, f), from_mhz(x, f.unit), ch,
+                                  names)
                 except OSError as e:
                     raise OSError(f"Cannot save {path}:\n{e}") from None
                 record["disk"][path][1] = read_bytes(path)
