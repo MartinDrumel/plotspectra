@@ -50,7 +50,19 @@ PROFILE2_SOURCES = {"slices": "smoothed slices", "min": "local minima",
                     "max": "local maxima"}
 NOISE_LAG = 16
 RESULT_MODES = {"minus1": "original \u2212 #1", "minus1plus1": "original \u2212 #1 + 1",
-                "minus1plus2": "original \u2212 #1 + #2", "custom": "custom\u2026"}
+                "minus1plus2": "original \u2212 #1 + #2",
+                "ratio1": "original / #1 (transmittance I/I0)", "custom": "custom\u2026"}
+TRANSMITTANCE_MODES = ("ratio1",)        # the result is a transmittance I / I0
+
+
+def ratio(y, base):
+    """y / base (transmittance I / I0, the baseline taken as I0); NaN where the
+    baseline is zero (or not finite)."""
+    y, base = np.asarray(y, dtype=float), np.asarray(base, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = y / base
+    out[~np.isfinite(out)] = np.nan
+    return out
 DEFAULT_CUSTOM = "original - #1 + #2"
 
 
@@ -490,8 +502,9 @@ def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAU
             if mode == "custom":
                 res = result_expression(custom, yf, b1, b2)
             else:
-                res = yf - b1 + (1.0 if mode == "minus1plus1" else
-                                 b2 if mode == "minus1plus2" else 0.0)
+                res = ratio(yf, b1) if mode == "ratio1" else \
+                    yf - b1 + (1.0 if mode == "minus1plus1" else
+                               b2 if mode == "minus1plus2" else 0.0)
             keep = mask[edges]
             out[name] = res[keep]
             if name == plot:
@@ -511,10 +524,11 @@ def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAU
             base, clean, info = compute_baseline(xf, yf, window, poly, outlier)
             base = anchor_baseline(yf, base, anchor_first, anchor_last, window)
         keep = mask[edges]                         # discarded windows: removed
-        out[name] = (yf - base)[keep]
+        res = ratio(yf, base) if mode == "ratio1" else yf - base
+        out[name] = res[keep]
         if name == plot:
             preview = {"x": xf[keep], "raw": yf[keep], "clean": clean[keep], "used": None,
                        "baseline": base[keep], "baseline2": None,
-                       "corrected": (yf - base)[keep], "outliers": info["outliers"],
+                       "corrected": res[keep], "outliers": info["outliers"],
                        "widest": info.get("widest", 0), "window": info.get("window", 0)}
     return x[mask], out, preview

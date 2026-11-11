@@ -56,8 +56,9 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   spectra such as FT-IR, robust slices in the spectrum unit: profile #1 follows
   the baseline and the fringes with the lines left out, an optional profile #2
   (smoothed slices, or local minima / maxima) keeps the contour of unresolved
-  bands; result original − #1, original − #1 + 1, original − #1 + #2 or any
-  formula of them.
+  bands; result original − #1, original − #1 + 1, original − #1 + #2, any
+  formula of them, or original / baseline (transmittance I/I0, for AM or FT-IR
+  spectra: the result is saved as a transmittance file).
 - **Analyze**: identify a peak by clicking on it: its frequency and the lines
   around it from Splatalogue (millimeter-wave spectra) or HITRAN (FT-IR), queried
   online (an internet connection is needed; no account). Line profile fit:

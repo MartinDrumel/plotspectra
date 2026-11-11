@@ -149,6 +149,11 @@ class BaselinePanel(QtWidgets.QWidget):
         f.addWidget(QtWidgets.QLabel("Anchor baseline:"), 3, 0)
         f.addWidget(self.anchor_first, 3, 1)
         f.addWidget(self.anchor_last, 3, 2)
+        self.sg_ratio = QtWidgets.QCheckBox("Transmittance I/I0 (original / baseline)")
+        self.sg_ratio.setToolTip("Divide by the baseline (taken as I0) instead of subtracting "
+                                 "it: the result is a transmittance file")
+        self.sg_ratio.toggled.connect(lambda _v: self.recompute(fit_y=True))
+        f.addWidget(self.sg_ratio, 4, 0, 1, 3)
         gl.addWidget(self.sg_box)
 
         # slices
@@ -211,7 +216,9 @@ class BaselinePanel(QtWidgets.QWidget):
         self.mode = QtWidgets.QComboBox()
         for key, text in B.RESULT_MODES.items():
             self.mode.addItem(text, key)
-        self.mode.setToolTip("original \u2212 #1 + 1: back to values around 1 (transmittance)")
+        self.mode.setToolTip("original \u2212 #1 + 1: back to values around 1. original / #1: "
+                             "the baseline taken as I0, the result is a transmittance I/I0 "
+                             "(saved as a transmittance file)")
         self.mode.currentIndexChanged.connect(lambda _i: (self.changed(), self._show_custom()))
         f.addRow("Result:", self.mode)
         self.custom = QtWidgets.QLineEdit(B.DEFAULT_CUSTOM)
@@ -496,7 +503,8 @@ class BaselinePanel(QtWidgets.QWidget):
              "straight": self.straight.isChecked(),
              "anchor_first": self.anchor_first.isChecked(),
              "anchor_last": self.anchor_last.isChecked(),
-             "method": self.method.currentData()}
+             "method": self.method.currentData(),
+             "mode": "ratio1" if self.sg_ratio.isChecked() else "minus1"}
         if s["method"] == "slices":
             s.update({"width1": self.width1.value(),
                       "width2": self.width2.value() if self.has_second else None,
@@ -529,12 +537,21 @@ class BaselinePanel(QtWidgets.QWidget):
             x, ch, pv = (run("Computing the baseline\u2026", job) if run and len(it["x"]) > 200000
                          else job())
             self.result, self.preview = (x, ch, s), pv
+            ratio_note = ""
+            if s.get("mode") in B.TRANSMITTANCE_MODES and pv is not None:
+                b = np.asarray(pv["baseline"], dtype=float)
+                b = b[np.isfinite(b)]
+                if b.size and (np.mean(b <= 0) > 0.01 or np.median(np.abs(b)) < 0.05 *
+                               np.nanpercentile(np.abs(pv["raw"]), 99)):
+                    ratio_note = ("<br><span style='color:#b9770e'>The baseline is close to or "
+                                  "below zero: I/I0 is not meaningful here (e.g. lock-in "
+                                  "derivative spectra); subtract it instead.</span>")
             if s["method"] == "slices":
                 self.status.setText(
                     f"{len(x)}/{len(it['x'])} points kept; profile #1: {pv['nodes']} slices, "
                     f"{pv['outliers']} line point(s) ignored"
                     + (f", {pv['masked']} masked by the peak finder" if s["mask_lines"] else "")
-                    + ".")
+                    + "." + ratio_note)
             else:
                 text = (f"{len(x)}/{len(it['x'])} points kept, "
                         f"{pv['outliers']} outlier point(s) interpolated.")
@@ -543,7 +560,7 @@ class BaselinePanel(QtWidgets.QWidget):
                     text += (f"<br><span style='color:#b9770e'>The lines span up to {wide} "
                              f"points, too many for a window of {win}: the baseline follows "
                              f"them. Use a window of at least {_odd(5 * wide)} points.</span>")
-                self.status.setText(text)
+                self.status.setText(text + ratio_note)
         except (ValueError, np.linalg.LinAlgError) as e:
             self.result = self.preview = None
             if s.get("mode") == "custom" and not self._check_custom():

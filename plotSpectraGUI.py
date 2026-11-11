@@ -39,6 +39,7 @@ import manipulations as M  # noqa: E402
 from duplicatesPanel import DuplicatesPanel  # noqa: E402
 from baselinePanel import BaselinePanel  # noqa: E402
 from baseline import RESULT_MODES as B_RESULT_MODES, PROFILE2_SOURCES as B_PROFILE2  # noqa: E402
+from baseline import TRANSMITTANCE_MODES as B_TRANSMITTANCE  # noqa: E402
 from simulatePanel import SimulatePanel  # noqa: E402
 import catconv  # noqa: E402
 import calibration as K  # noqa: E402
@@ -3123,6 +3124,8 @@ class CorrectBaselinePanel(BaselinePanel):
         else:
             text = (f"Savitzky-Golay window {s['window']}, poly {s['poly']}, "
                     f"outlier factor {s['outlier']:g}")
+        if s.get("method") != "slices" and s.get("mode") == "ratio1":
+            text += ", result original / baseline (transmittance I/I0)"
             anchors = [w for w, on in (("first", s["anchor_first"]), ("last", s["anchor_last"]))
                        if on]
             if anchors:
@@ -3136,10 +3139,14 @@ class CorrectBaselinePanel(BaselinePanel):
         return "Baseline correction: " + text + (f"; discarded {', '.join(disc)}" if disc else "")
 
     def prepare(self):
-        """Build the results from the decisions; False if there is nothing to save."""
+        """Build the results from the decisions; False if there is nothing to save.
+        A result original / baseline (I/I0) is a transmittance file."""
         self.results, self._hide = [], []
+        self.result_kind = self.result_yunit = None
         for k, (x, ch, s) in self.corrected().items():
             f = self.file_of[k]
+            if s.get("mode") in B_TRANSMITTANCE:
+                self.result_kind = "ftir_transmittance"
             base, history = M.header_lines(f.path)
             line = f"{M.HISTORY} {self.describe(s)} ({M.stamp()})"
             if history:      # already a PlotSpectra result: edit it
@@ -4837,9 +4844,12 @@ class MainWindow(QtWidgets.QMainWindow):
             os.path.basename(r[1]) for r in new + edited), 6000)
         errors = []
         result_yunit = getattr(dlg, "result_yunit", None)
+        result_kind = getattr(dlg, "result_kind", None)
         for f, _path, _cols, _srcs in edited:   # edited in place: reload, keep its display settings
             if result_yunit:
                 f.yunit = result_yunit
+            if result_kind and f.kind != "amfm" and result_kind != "simulation":
+                f.kind, f.yunit = result_kind, None      # e.g. a transmittance now
         errors += [e for _f, e in self.run_busy("Reloading the edited file(s)\u2026", self._load_all,
                                                 [r[0] for r in edited]) if e]
         self.push_undo(record)
