@@ -104,7 +104,9 @@ PROJECT_VERSION = 1
 UNIT_TO_MHZ = {"Hz": 1.0e-6, "kHz": 1.0e-3, "MHz": 1.0, "GHz": 1.0e3, "THz": 1.0e6, "cm-1": 29979.2458}
 # wavelength in micrometers: nu (MHz) = C_UM_MHZ / lambda (um), and back
 C_UM_MHZ = 299792458.0
-UNITS = list(UNIT_TO_MHZ) + ["\u00b5m"]
+# wavelengths: nu (MHz) = constant / lambda (in that unit)
+WAVELENGTH_UNITS = {"\u00b5m": C_UM_MHZ, "nm": C_UM_MHZ * 1e3}
+UNITS = list(UNIT_TO_MHZ) + list(WAVELENGTH_UNITS)
 UNIT_AXIS_LABEL = {
     "Hz": "Frequency /Hz",
     "kHz": "Frequency /kHz",
@@ -113,24 +115,25 @@ UNIT_AXIS_LABEL = {
     "THz": "Frequency /THz",
     "cm-1": r"Wavenumber /cm$^{-1}$",
     "\u00b5m": "Wavelength /\u00b5m",
+    "nm": "Wavelength /nm",
 }
-PLOT_UNIT_CYCLE = ["MHz", "GHz", "THz", "cm-1", "\u00b5m"]   # units of the toolbar button
+PLOT_UNIT_CYCLE = ["MHz", "GHz", "THz", "cm-1", "\u00b5m", "nm"]   # units of the toolbar button
 UNIT_ICON_TEXT = {"cm-1": "cm\u207b\u00b9"}
-UNIT_DECIMALS = {"Hz": 0, "kHz": 2, "MHz": 4, "GHz": 6, "THz": 7, "cm-1": 5, "\u00b5m": 6}
+UNIT_DECIMALS = {"Hz": 0, "kHz": 2, "MHz": 4, "GHz": 6, "THz": 7, "cm-1": 5, "\u00b5m": 6, "nm": 4}
 
 
 def to_mhz(values, unit):
     """Frequencies (or wavelengths) in `unit` -> MHz."""
     values = np.asarray(values, dtype=float)
-    if unit == "\u00b5m":
+    if unit in WAVELENGTH_UNITS:
         with np.errstate(divide="ignore"):
-            return C_UM_MHZ / values
+            return WAVELENGTH_UNITS[unit] / values
     return values * UNIT_TO_MHZ[unit]
 
 
 def from_mhz(values, unit):
     """MHz -> `unit` (the wavelength conversion is its own inverse)."""
-    return to_mhz(values, unit) if unit == "\u00b5m" else \
+    return to_mhz(values, unit) if unit in WAVELENGTH_UNITS else \
         np.asarray(values, dtype=float) / UNIT_TO_MHZ[unit]
 
 
@@ -447,14 +450,14 @@ def is_dfg(path, max_lines=60):
 # frequency units written in column headers -> units of the program
 COLUMN_FREQ_UNIT = {"cm^-1": "cm-1", "cm-1": "cm-1", "1/cm": "cm-1", "Hz": "Hz", "kHz": "kHz",
                     "MHz": "MHz", "GHz": "GHz", "THz": "THz",
-                    "um": "\u00b5m", "\u00b5m": "\u00b5m", "micron": "\u00b5m"}
+                    "um": "\u00b5m", "\u00b5m": "\u00b5m", "micron": "\u00b5m", "nm": "nm"}
 # X columns named as a frequency but without a unit ("freq"): a frequency
 # in the unit chosen for the file (cm-1 by default for DFG files)
 FREQ_COLUMN_NAME = re.compile(r"^\s*(freq(uency|uencies)?|wave\s*numbers?|wn|nu|\u03bd|"
                               r"diff(erence)?\s*freq(uency)?)\s*$", re.IGNORECASE)
 KNOWN_UNITS = {"V", "mV", "\u00b5V", "uV", "nV", "W", "mW", "\u00b5W", "nW", "A", "mA", "s",
                "ms", "K", "C", "\u00b0C", "Hz", "kHz", "MHz", "GHz", "THz", "dB", "dBm",
-               "cm-1", "cm^-1", "um", "\u00b5m", "deg"}
+               "cm-1", "cm^-1", "um", "\u00b5m", "nm", "deg"}
 
 
 def split_column_name(text):
@@ -1661,7 +1664,7 @@ class ConvertDialog(QtWidgets.QDialog):
         form.addRow("Save as:", row)
         self.load_new = QtWidgets.QCheckBox("Load the converted file")
         form.addRow(self.load_new)
-        note = QtWidgets.QLabel("Wavelengths: \u03bb(\u00b5m) = c / \u03bd. "
+        note = QtWidgets.QLabel("Wavelengths (\u00b5m, nm): \u03bb = c / \u03bd. "
                                 "The original file is not modified.")
         note.setEnabled(False)
         form.addRow(note)
@@ -3674,7 +3677,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                   icon="reset",
                                   tip="Full range, no normalization, no vertical shifts")
         self.act_units = act("Next plot &unit", self.cycle_plot_unit, QtGui.QKeySequence("Ctrl+U"),
-                             tip="Plot units: MHz \u2192 GHz \u2192 THz \u2192 cm-1 \u2192 \u00b5m")
+                             tip="Plot units: MHz \u2192 GHz \u2192 THz \u2192 cm-1 \u2192 \u00b5m "
+                                 "\u2192 nm")
         self.act_average = act("&Average\u2026", lambda: self.manipulate(AverageDialog),
                                icon="average", tip="Average spectra (weighted or not)")
         self.act_smooth = act("&Smooth / resample\u2026", lambda: self.manipulate(SmoothDialog),
@@ -3974,7 +3978,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hl.addWidget(self.sel_unit, 1)
         convert_btn = QtWidgets.QPushButton("Convert\u2026")
         convert_btn.setToolTip("Save a copy of this file in another unit "
-                               "(kHz, MHz, GHz, THz, cm-1, \u00b5m)")
+                               "(kHz, MHz, GHz, THz, cm-1, \u00b5m, nm)")
         convert_btn.clicked.connect(self.convert_file)
         hl.addWidget(convert_btn)
         f.addRow("File unit:", unit_row)

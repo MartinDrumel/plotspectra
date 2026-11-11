@@ -137,6 +137,21 @@ class CalibratePanel(QtWidgets.QWidget):
         header.setSectionResizeMode(1, qenum(QtWidgets.QHeaderView, "ResizeMode", "Stretch"))
         self.tree.itemChanged.connect(lambda _i, _c: self.refs_changed())
         gl.addWidget(self.tree)
+        # line lists of the user, anywhere on the disk (remembered between sessions)
+        row = QtWidgets.QHBoxLayout()
+        b_add = QtWidgets.QPushButton("Add reference files\u2026")
+        b_add.setToolTip(
+            "Use your own line lists: HITRAN .par files, or text files with the reference "
+            "wavenumber (cm-1) as first number of each line. Name them as the provided ones "
+            "(molecule_source_range, e.g. CO_Smith_2000-2200wn.txt) to see the molecule and "
+            "the range; they are listed with \u201c(added)\u201d and kept for the next sessions.")
+        b_add.clicked.connect(self.add_reference_files)
+        b_rm = QtWidgets.QPushButton("Remove added")
+        b_rm.setToolTip("Forget the reference files you added (the files are not deleted)")
+        b_rm.clicked.connect(self.remove_added_references)
+        row.addWidget(b_add)
+        row.addWidget(b_rm)
+        gl.addLayout(row)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("4. Fit")
@@ -203,9 +218,71 @@ class CalibratePanel(QtWidgets.QWidget):
         self.f_low.setText(f"{x[0]:.4f}")
         self.f_high.setText(f"{x[-1]:.4f}")
         self.zero.setChecked(bool(x[-1] >= 1000))   # as calibration.py: through 0 above FIR
-        self.refs = K.list_references(self.reference_folder())
+        self.load_references()
         self.fill_tree()
         self.find_peaks()
+
+    # ------------------------------------------------------------- user references
+    def _settings(self):
+        return getattr(self.host, "settings", None)
+
+    def added_reference_paths(self):
+        st = self._settings()
+        v = st.value("calibration/added_references", []) if st is not None else []
+        if isinstance(v, str):
+            v = [v] if v else []
+        return [p for p in (v or []) if isinstance(p, str)]
+
+    def load_references(self):
+        """The provided references, then the files added by the user (that still exist)."""
+        self.refs = K.list_references(self.reference_folder())
+        for path in self.added_reference_paths():
+            if os.path.isfile(path):
+                r = K.parse_reference_name(path)
+                r["source"] = (r["source"] if r["source"] != "-" else
+                               os.path.splitext(os.path.basename(path))[0]) + " (added)"
+                self.refs.append(r)
+
+    def add_reference_files(self):
+        st = self._settings()
+        start = os.path.dirname(self.added_reference_paths()[-1]) \
+            if self.added_reference_paths() else os.path.expanduser("~")
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Add reference line lists", start,
+            "Line lists (*.par *.txt *.dat *.csv);;All files (*)")
+        if not paths:
+            return
+        paths = [os.path.abspath(p) for p in paths]
+        bad = []
+        for p in paths:
+            try:
+                if K.read_reference(p)[0].size == 0:
+                    bad.append(os.path.basename(p))
+            except (OSError, ValueError, IndexError):
+                bad.append(os.path.basename(p))
+        good = [p for p in paths if os.path.basename(p) not in bad]
+        added = self.added_reference_paths()
+        added += [p for p in good if p not in added]
+        if st is not None:
+            st.setValue("calibration/added_references", added)
+        self.load_references()
+        self._check_after_fill = set(good)
+        self.fill_tree()
+        if good:
+            self.refs_changed()
+        self.status.setText(
+            (f"Added: {', '.join(os.path.basename(p) for p in good)}." if good else "")
+            + (f" No line read in: {', '.join(bad)} (first number of each line, in cm-1)."
+               if bad else ""))
+
+    def remove_added_references(self):
+        st = self._settings()
+        if st is not None:
+            st.setValue("calibration/added_references", [])
+        self.load_references()
+        self.fill_tree()
+        self.refs_changed()
+        self.status.setText("The added reference files are no longer listed.")
 
     def covers(self, r):
         """A reference file (or a merged reference) has lines in the spectrum."""
@@ -219,7 +296,8 @@ class CalibratePanel(QtWidgets.QWidget):
         of one source merged; those covering the spectrum first."""
         if self.spec is None:
             return
-        checked = set(self.checked_paths())
+        checked = set(self.checked_paths()) | getattr(self, "_check_after_fill", set())
+        self._check_after_fill = set()
         self.tree.blockSignals(True)
         self.tree.clear()
         groups = {}

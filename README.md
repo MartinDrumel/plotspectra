@@ -35,7 +35,7 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
 
 ## What it does
 
-- **Files**: spectra (Hz to THz, cm⁻¹, µm), AM/FM lock-in scans (X, Y, R),
+- **Files**: spectra (Hz to THz, cm⁻¹, µm, nm), AM/FM lock-in scans (X, Y, R),
   CP-MMW chirped-pulse spectra (BlackChirp `.fft` exports), DFG scans, FT-IR
   spectra (transmission, transmittance or absorbance, including Bruker `.dpt`
   exports), multi-column tables (X and Y columns chosen in the GUI), line
@@ -73,6 +73,10 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   and individual lines saved in `Processed/`. DFG intensities default to µV.
 
 ## Calibration references
+
+Your own line lists can be added from the calibration panel ("Add reference
+files…"): HITRAN `.par` files, or text files with the wavenumber (cm-1) as
+first number of each line; they are remembered between sessions.
 
 The reference line lists are in `CalibrationReferences/`. Files are named
 `<molecule>_<source>_<range>` (e.g. `h2o_Matsushima_FIR.txt`,

@@ -249,7 +249,7 @@ def read_reference(path, cutoff=1e-22, lo=None, hi=None):
         vals = []
         for ln in lines:
             try:
-                vals.append(float(ln.split()[0]))
+                vals.append(float(re.split(rb"[\s,;]+", ln.strip())[0]))
             except (ValueError, IndexError):
                 continue
         freq = np.array(vals)
