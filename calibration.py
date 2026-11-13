@@ -263,13 +263,16 @@ def read_reference(path, cutoff=1e-22, lo=None, hi=None):
 
 # ---------------------------------------------------------------- peak finder
 def find_peaks(x, y, snr=3.0, xmin=None, xmax=None, side="auto", window=1001,
-               target_points=200_000, refine=True):
+               target_points=200_000, refine=True, prominence=True):
     """Peaks of a spectrum (from peakfind_FTIR_gpt.find_peaks): local maxima
     whose significance (y - baseline) / sigma >= snr, baseline = rolling
     median, sigma from a one-sided percentile (computed on a down-sampled
-    copy for speed). refine: parabolic interpolation of the centre and height
-    through the maximum and its two neighbours (sub-sample accuracy).
-    Returns (px, py, z, side)."""
+    copy for speed). prominence: a peak must also stand out from its own
+    surroundings (scipy prominence, within the window) by snr x the
+    point-to-point noise: the noise wiggles of a broad dip or of the shoulder
+    of a line, below the rolling baseline, are not peaks. refine: parabolic
+    interpolation of the centre and height through the maximum and its two
+    neighbours (sub-sample accuracy). Returns (px, py, z, side)."""
     from scipy import ndimage as ndi
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -307,6 +310,14 @@ def find_peaks(x, y, snr=3.0, xmin=None, xmax=None, side="auto", window=1001,
     if xmax is not None:
         keep &= x < xmax
     i = np.flatnonzero(keep)
+    if prominence and i.size:
+        from scipy.signal import peak_prominences
+        dy = np.diff(y[np.isfinite(y)])
+        noise = 1.4826 * float(np.median(np.abs(dy))) / np.sqrt(2) if dy.size else 0.0
+        if noise > 0:
+            i = i[(i > 0) & (i < n - 1)]
+            prom = peak_prominences(np.nan_to_num(ys, nan=np.nanmin(ys)), i, wlen=w)[0]
+            i = i[prom >= snr * noise]
     px, py = x[i].copy(), y[i].copy()
     if refine and i.size:
         y0, y1, y2 = ys[i - 1], ys[i], ys[i + 1]
@@ -345,12 +356,24 @@ def find_matches(ref, peaks, tolerance):
     return np.array(mp), np.array(mr)
 
 
-def fit_line(mp, mr, intercept_zero):
-    """(Exp - Ref) = slope * Exp + intercept (calibration.fit_line)."""
+# corrections: (Exp - Ref) = slope * Exp + intercept, f_cal = f (1 - slope) - intercept
+CORRECTIONS = {"linear": "linear: offset and scale",
+               "scale": "scale only (intercept = 0)",
+               "offset": "constant offset (slope = 0)"}
+
+
+def fit_line(mp, mr, intercept_zero, model=None):
+    """(Exp - Ref) = slope * Exp + intercept (calibration.fit_line). model:
+    "linear", "scale" (intercept 0, multiplicative correction) or "offset"
+    (slope 0: every frequency shifted by the same amount, the mean difference);
+    None: "scale" if intercept_zero, else "linear"."""
+    model = model or ("scale" if intercept_zero else "linear")
     mp = np.asarray(mp, dtype=float)
     mr = np.asarray(mr, dtype=float)
     diff = mp - mr
-    if intercept_zero:
+    if model == "offset":
+        slope, intercept = 0.0, float(np.mean(diff))
+    elif model == "scale":
         slope = float(np.linalg.lstsq(mp[:, None], diff, rcond=None)[0][0])
         intercept = 0.0
     else:
@@ -364,21 +387,60 @@ def _sigma(r):
     return float(np.std(r, ddof=1)) if r.size > 1 else float(np.std(r))
 
 
-def calibrate(mp, mr, intercept_zero=False, outlier_k=1.5):
-    """Two-pass fit: all matches, then without |residual| > k sigma."""
-    if len(mp) < (1 if intercept_zero else 2):
+def _one_per_peak(mp, score, keep):
+    """Among the kept pairs, one per experimental peak: the smallest score."""
+    out = keep.copy()
+    idx = np.flatnonzero(keep)
+    if idx.size == 0:
+        return out
+    order = idx[np.lexsort((score[idx], mp[idx]))]       # by peak, then by score
+    first = np.ones(order.size, dtype=bool)
+    first[1:] = mp[order][1:] != mp[order][:-1]
+    out[order[~first]] = False
+    return out
+
+
+def calibrate(mp, mr, intercept_zero=False, outlier_k=1.5, model=None, max_iter=30):
+    """Fit with a robust rejection of the wrong matches. Every pair within the
+    tolerance is used at first (the calibration may be far off); then, until
+    the kept pairs no longer change:
+      - residuals r = calibrated exp - ref of all the pairs with the current fit;
+      - centre = median and spread = 1.4826 x MAD of the residuals of the kept
+        pairs (hardly moved by the wrong matches, unlike the standard deviation);
+      - pairs with |r - centre| > k x spread are rejected; a peak matched to
+        several lines keeps the pair closest to the centre;
+      - fit again with the kept pairs.
+    A pair rejected early can come back when the fit improves. model: see fit_line."""
+    model = model or ("scale" if intercept_zero else "linear")
+    need = 2 if model == "linear" else 1
+    mp, mr = np.asarray(mp, dtype=float), np.asarray(mr, dtype=float)
+    if len(mp) < need:
         raise ValueError("Not enough matches between the peaks and the references.")
-    p1 = fit_line(mp, mr, intercept_zero)
+    p1 = fit_line(mp, mr, intercept_zero, model)          # all the pairs
     s1 = _sigma(p1["resid"])
-    keep = np.ones(p1["resid"].size, dtype=bool) if s1 == 0 else \
-        np.abs(p1["resid"]) <= outlier_k * s1
-    if keep.sum() >= (1 if intercept_zero else 2):
-        p2 = fit_line(p1["mp"][keep], p1["mr"][keep], intercept_zero)
-    else:
-        p2, keep = p1, np.ones_like(keep)
-    return {"pass1": p1, "sigma1": s1, "final": p2, "sigma": _sigma(p2["resid"]),
-            "slope": p2["slope"], "intercept": p2["intercept"], "kept": keep,
-            "rejected": int((~keep).sum())}
+    keep = np.ones(mp.size, dtype=bool)
+    cur = p1
+    for _ in range(max_iter):
+        r = calib_freq(mp, cur["slope"], cur["intercept"]) - mr
+        centre = float(np.median(r[keep]))
+        spread = 1.4826 * float(np.median(np.abs(r[keep] - centre)))
+        if spread <= 0:
+            spread = _sigma(r[keep]) or 1e-300
+        new = np.abs(r - centre) <= outlier_k * spread
+        new = _one_per_peak(mp, np.abs(r - centre), new)
+        if new.sum() < need:
+            break
+        if np.array_equal(new, keep):
+            break
+        keep = new
+        cur = fit_line(mp[keep], mr[keep], intercept_zero, model)
+    p2 = fit_line(mp[keep], mr[keep], intercept_zero, model)
+    every = {"mp": mp, "mr": mr, "diff": mp - mr,      # all the pairs, with the final fit
+             "resid": calib_freq(mp, p2["slope"], p2["intercept"]) - mr}
+    return {"pass1": every, "first": p1, "sigma1": s1, "final": p2,
+            "sigma": _sigma(p2["resid"]), "slope": p2["slope"],
+            "intercept": p2["intercept"], "kept": keep, "rejected": int((~keep).sum()),
+            "model": model}
 
 
 def calib_freq(freq, slope, intercept):

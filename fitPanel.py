@@ -8,8 +8,9 @@ doublets), the trace (normal, first or second derivative), the fit options
 and the results. Right (the main plot): top, the spectrum (black) and the fit
 (#DC267F by default, colors editable) with a mark at each peak; bottom, the
 residuals. A left click on the top plot adds a peak there and fits all the
-peaks over the points around them, in view (zoom first); a right click removes the
-nearest peak.
+peaks over the points around them, in view (zoom first); a right click on a
+peak offers to remove it. Zooming keeps the peaks and the fit (Reset clears them):
+the fit covers the view and every peak.
 
 The host (PlotSpectra's main window) provides: figure, canvas, nav,
 font_size, display_unit, tool, run_busy(text, func) (optional) and
@@ -26,11 +27,25 @@ from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 from matplotlib.ticker import FuncFormatter
 
 import lineshapes as LS
+import autofit as AF
 
 Qt = QtCore.Qt
 DEFAULT_DATA_COLOR = "#000000"
 DEFAULT_FIT_COLOR = "#DC267F"
 MAX_FIT_POINTS = 400000
+PICK_PIXELS = 12                # a right click this close to a peak (pixels) picks it
+KEEP_INFO = (
+    "Keep and close saves the fitted lines as a peak list and closes the tab.\n\n"
+    "The peak list is a text file in the Processed folder of the spectrum "
+    "(<spectrum>_peaks_<range>.txt): one row per line with its center and "
+    "uncertainty, its height (the fit at the center), amplitude, width(s) and SNR.\n\n"
+    "It is added to the Files list as a \u201cPeak list\u201d, drawn as vertical lines at "
+    "the centers; in the settings of the selected file, \u201cShow peaks as\u201d also "
+    "offers sticks from 0 to the amplitude, or from the baseline to the top of each "
+    "peak. It does not replace the spectrum, which stays as it was.\n\n"
+    "The Calibrate tab can use it instead of its peak finder (\u201cPeaks from\u201d), "
+    "e.g. to calibrate with the fitted centers.\n\n"
+    "Close leaves without saving anything.")
 DEFAULT_WIDTH_MHZ = 1.0          # starting FWHM of millimeter-wave spectra
 DEFAULT_WIDTH_CM = 0.001         # starting FWHM of FT-IR spectra (cm-1)
 CM1_MHZ = 29979.2458             # MHz per cm-1
@@ -344,12 +359,12 @@ class FitPanel(QtWidgets.QWidget):
         f.addRow("Center within:", self.center_window)
         row = QtWidgets.QHBoxLayout()
         b_fit = QtWidgets.QPushButton("Fit")
-        b_fit.setToolTip("Fit again over the points in view")
+        b_fit.setToolTip("Fit again over the points in view and around every peak")
         b_fit.clicked.connect(self.refit)
         b_last = QtWidgets.QPushButton("Remove last")
         b_last.clicked.connect(self.remove_last)
-        b_clear = QtWidgets.QPushButton("Clear")
-        b_clear.setToolTip("Remove all the peaks")
+        b_clear = QtWidgets.QPushButton("Reset")
+        b_clear.setToolTip("Remove all the peaks and the fit (zooming keeps them)")
         b_clear.clicked.connect(self.clear_peaks)
         for b in (b_fit, b_last, b_clear):
             row.addWidget(b)
@@ -387,13 +402,95 @@ class FitPanel(QtWidgets.QWidget):
             "part: residual oscillations next to the lines would overestimate it.")
         f.addRow(self.noise_label)
         f.addRow(row)
-        hint = QtWidgets.QLabel("Zoom on the lines, then click on each peak (right click: "
-                                "remove the nearest), also with the zoom tool on: a click "
-                                "picks, a drag zooms. The fit uses the points in view "
-                                "around the clicked lines.")
+        hint = QtWidgets.QLabel("Zoom on the lines, then click on each peak (right click on "
+                                "a peak: remove it), also with the zoom tool on: a click "
+                                "picks, a drag zooms. Zooming keeps the peaks and the fit "
+                                "(Reset clears them); a new fit covers the view and every "
+                                "peak.")
         hint.setWordWrap(True)
         hint.setEnabled(False)
         f.addRow(hint)
+        lay.addWidget(g)
+
+        # automatic: every line found by the peak finder, fitted with the settings above
+        g = QtWidgets.QGroupBox("Fit all lines")
+        f = QtWidgets.QFormLayout(g)
+        self.all_scope = QtWidgets.QComboBox()
+        self.all_scope.addItem("the range in view", "view")
+        self.all_scope.addItem("the whole spectrum", "all")
+        compact(self.all_scope, 10)
+        f.addRow("Search in:", self.all_scope)
+        self.all_snr = QtWidgets.QDoubleSpinBox()
+        self.all_snr.setRange(1.0, 1000.0)
+        self.all_snr.setDecimals(1)
+        self.all_snr.setValue(10.0)
+        self.all_snr.setToolTip("Lines kept when they stand out from the troughs around "
+                                "them (their prominence) by this many times the "
+                                "point-to-point noise: independent of the baseline, raw "
+                                "scans with a drift work as well")
+        f.addRow("SNR threshold:", self.all_snr)
+        self.all_side = QtWidgets.QComboBox()
+        for text, key in (("automatic", "auto"), ("up", "high"), ("down", "low")):
+            self.all_side.addItem(text, key)
+        self.all_side.setToolTip("Side where the lines point (first derivatives: up = up "
+                                 "then down along X); automatic: from the data")
+        compact(self.all_side, 10)
+        f.addRow("Lines point:", self.all_side)
+        row = QtWidgets.QHBoxLayout()
+        self.all_imin, self.all_imax = QtWidgets.QLineEdit(), QtWidgets.QLineEdit()
+        for e, ph in ((self.all_imin, "min"), (self.all_imax, "max")):
+            e.setPlaceholderText(ph + " (none)")
+            e.setMinimumWidth(50)
+            e.setToolTip("Only the lines whose intensity (height of the trace at the line) "
+                         "lies between min and max are fitted, e.g. 0.3 - 0.9 on a "
+                         "transmittance: no saturated or very weak lines. Empty: no limit. "
+                         "(Not used for first derivative traces.)")
+            row.addWidget(e, 1)
+        f.addRow("Intensity:", row)
+        self.all_doppler = QtWidgets.QCheckBox("Starting FWHM = Doppler width")
+        self.all_doppler.setChecked(True)
+        self.all_doppler.setToolTip("The FWHM expected from Doppler broadening only, "
+                                    "7.162e-7 x center x sqrt(T / M): the starting width of "
+                                    "every line (and the distance under which lines are "
+                                    "fitted together). Unticked: the starting FWHM above")
+        f.addRow(self.all_doppler)
+        row = QtWidgets.QHBoxLayout()
+        self.all_mass = QtWidgets.QDoubleSpinBox()
+        self.all_mass.setRange(1.0, 10000.0)
+        self.all_mass.setDecimals(3)
+        self.all_mass.setValue(32.026)
+        self.all_mass.setSuffix(" u")
+        self.all_mass.setToolTip("Mass of the molecule (u), e.g. 16.031 for CH4, 32.026 for "
+                                 "CH3OH, 18.011 for H2O")
+        self.all_temp = QtWidgets.QDoubleSpinBox()
+        self.all_temp.setRange(1.0, 5000.0)
+        self.all_temp.setDecimals(1)
+        self.all_temp.setValue(296.0)
+        self.all_temp.setSuffix(" K")
+        for w in (self.all_mass, self.all_temp):
+            w.setMinimumWidth(60)
+        row.addWidget(QtWidgets.QLabel("Mass:"))
+        row.addWidget(self.all_mass, 1)
+        row.addWidget(QtWidgets.QLabel("T:"))
+        row.addWidget(self.all_temp, 1)
+        f.addRow(row)
+        self.all_doppler.toggled.connect(lambda on: (self.all_mass.setEnabled(on),
+                                                     self.all_temp.setEnabled(on)))
+        self.all_saturated = QtWidgets.QCheckBox("Skip saturated lines (flat bottom)")
+        self.all_saturated.setToolTip("Lines whose extreme is flat over several points: their "
+                                      "profile cannot be fitted")
+        f.addRow(self.all_saturated)
+        self.all_max = QtWidgets.QSpinBox()
+        self.all_max.setRange(1, 5000)
+        self.all_max.setValue(300)
+        self.all_max.setToolTip("At most this many lines (the most significant first)")
+        f.addRow("At most:", self.all_max)
+        b_all = QtWidgets.QPushButton("Find and fit all lines")
+        b_all.setToolTip("Replaces the lines clicked so far. Lines a few widths apart are "
+                         "fitted together, then everything once more; remove lines with "
+                         "\u2715 in the table, add missed ones by clicking")
+        b_all.clicked.connect(self.fit_all)
+        f.addRow(b_all)
         lay.addWidget(g)
 
         # results: shown below the plots by the host (set_below_plot), plots : results = 3 : 1
@@ -433,9 +530,24 @@ class FitPanel(QtWidgets.QWidget):
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
+        row = QtWidgets.QHBoxLayout()
+        self.btn_keep = QtWidgets.QPushButton("Keep and close")
+        self.btn_keep.setToolTip("Save the fitted lines as a peak list (added to the Files list, "
+                                 "drawn as vertical lines), then close")
+        self.btn_keep.clicked.connect(self.keep_and_close)
         self.btn_cancel = QtWidgets.QPushButton("Close")
+        self.btn_cancel.setToolTip("Close without saving the peak list")
         self.btn_cancel.clicked.connect(lambda: self.host.tool_finished(self, False))
-        lay.addWidget(self.btn_cancel)
+        info = QtWidgets.QToolButton()
+        info.setText("\u24d8")
+        info.setAutoRaise(True)
+        info.setToolTip("What does Keep and close do?")
+        info.clicked.connect(lambda: QtWidgets.QMessageBox.information(
+            self, "Keep and close", KEEP_INFO))
+        row.addWidget(self.btn_keep, 1)
+        row.addWidget(self.btn_cancel, 1)
+        row.addWidget(info)
+        lay.addLayout(row)
         lay.addStretch()
         self._profile_changed(refit=False)
         self._fm_enable()
@@ -733,9 +845,48 @@ class FitPanel(QtWidgets.QWidget):
             return
         if event.button == 1:              # where (and how high) the user clicked
             self.peaks.append((float(event.xdata), float(event.ydata)))
+            self.peaks.sort(key=lambda p: p[0])
             self.refit()
         elif event.button == 3 and self.peaks:
-            i = int(np.argmin([abs(p[0] - event.xdata) for p in self.peaks]))
+            i = self.peak_near(event)
+            if i is not None:
+                self._remove_menu(i)
+
+    def peak_positions(self):
+        """Position of each peak: its fitted center, else its click."""
+        pos = [p[0] for p in self.peaks]
+        r = self.result
+        if r is not None and r.get("clicks") == pos:
+            for k in range(len(pos)):
+                v = r.get("values", {}).get((k, "Center"))
+                if v is not None and np.isfinite(v):
+                    pos[k] = float(v)
+        return pos
+
+    def peak_near(self, event, pixels=PICK_PIXELS):
+        """Index of the peak (fitted center or click) closest to the mouse along
+        x, if within `pixels`; None otherwise."""
+        ax = self.host.figure.axes[0]
+        best, dist = None, pixels
+        for k, (c, pos) in enumerate(zip(self.peaks, self.peak_positions())):
+            for xv in {c[0], pos}:
+                d = abs(ax.transData.transform((xv, 0))[0] - event.x)
+                if d <= dist:
+                    best, dist = k, d
+        return best
+
+    def _remove_menu(self, i):
+        """Context menu of a peak: remove it (and fit the others again)."""
+        menu = QtWidgets.QMenu(self)
+        x0 = self.peak_positions()[i]
+        act = menu.addAction(f"Remove peak ({x0:.10g} {self.unit()})")
+        chosen = menu.exec(QtGui.QCursor.pos()) if hasattr(menu, "exec") else \
+            menu.exec_(QtGui.QCursor.pos())
+        if chosen is act:
+            self.remove_peak(i)
+
+    def remove_peak(self, i):
+        if 0 <= i < len(self.peaks):
             del self.peaks[i]
             self.refit()
 
@@ -759,6 +910,19 @@ class FitPanel(QtWidgets.QWidget):
         x = self.spec["x"]
         return float(x[0]), float(x[-1])
 
+    def fit_range(self):
+        """Points of the fit: the view, widened to the range of the previous fit
+        and to every peak (zooming in does not drop the peaks out of view)."""
+        lo, hi = self.view_range()
+        pad = 0.05 * (hi - lo)
+        if self.result is not None and "range" in self.result:
+            lo, hi = min(lo, self.result["range"][0]), max(hi, self.result["range"][1])
+        pos = [p[0] for p in self.peaks]
+        if pos:
+            lo, hi = min(lo, min(pos) - pad), max(hi, max(pos) + pad)
+        x = self.spec["x"]
+        return max(lo, float(np.min(x))), min(hi, float(np.max(x)))
+
     def refit(self):
         if not self.active or self.spec is None:
             return
@@ -767,36 +931,19 @@ class FitPanel(QtWidgets.QWidget):
             self._show_table()
             self.draw(keep_view=True)
             return
-        lo, hi = self.view_range()
+        lo, hi = self.fit_range()
         x, y = self.spec["x"], self.spec["y"]
         sel = (x >= lo) & (x <= hi)
         self._message = ""
         if sel.sum() > MAX_FIT_POINTS:
-            self._message = (f"Zoom in on the lines to fit ({sel.sum():,} points in view, "
+            self._message = (f"Zoom in on the lines to fit ({sel.sum():,} points to fit, "
                              f"at most {MAX_FIT_POINTS:,})")
             self.status.setText(self._message)
             self.result = None
             self._show_table()
             self.draw(keep_view=True)
             return
-        inside = [p for p in self.peaks if lo <= p[0] <= hi]
-        if len(inside) < len(self.peaks):
-            self.peaks = inside
-            self.status.setText("Peaks outside the view were removed.")
-        if not self.peaks:
-            self.result = None
-            self._show_table()
-            self.draw(keep_view=True)
-            return
-        args = dict(profile=self.profile.currentData(),
-                    derivative=self.derivative.currentData(),
-                    width=None if self.auto_width.isChecked() else self.width.value(),
-                    same_width=self.same.isChecked(), baseline=self.baseline_value(),
-                    free_ratio=self.free_ratio.isChecked(), delta_ppm=self.delta.value(),
-                    center_window=self.center_window.value(),
-                    levels=[p[1] for p in self.peaks], fm=self.fm_value(),
-                    fit_fm=self.fm_mode_key() == "fitted" and self.fm_value() > 0,
-                    direction=self.direction.currentData(), doppler=self.doppler_value())
+        args = self.fit_args([p[1] for p in self.peaks])
         if args["width"] and args["width"] > 0.2 * (hi - lo):   # e.g. a wrong unit
             args["width"] = None
             self._message = (f"The starting FWHM ({self.width.value():g} {self.unit()}) is "
@@ -819,6 +966,7 @@ class FitPanel(QtWidgets.QWidget):
         try:
             self.result = run("Fitting…", job) if run else job()
             self.result["range"] = (lo, hi)
+            self.result["clicks"] = list(peaks)
             self.result["settings"] = args
             self._remember_fit(args)
             self._noise_away_from_lines()
@@ -832,6 +980,96 @@ class FitPanel(QtWidgets.QWidget):
             self.status.setText(f"Cannot fit: {e}")
         self._show_table()
         self.draw(keep_view=True)
+
+    def fit_args(self, levels=None):
+        """Settings of the fit (LS.fit keyword arguments)."""
+        return dict(profile=self.profile.currentData(),
+                    derivative=self.derivative.currentData(),
+                    width=None if self.auto_width.isChecked() else self.width.value(),
+                    same_width=self.same.isChecked(), baseline=self.baseline_value(),
+                    free_ratio=self.free_ratio.isChecked(), delta_ppm=self.delta.value(),
+                    center_window=self.center_window.value(),
+                    levels=levels, fm=self.fm_value(),
+                    fit_fm=self.fm_mode_key() == "fitted" and self.fm_value() > 0,
+                    direction=self.direction.currentData(), doppler=self.doppler_value())
+
+    @staticmethod
+    def value_of(edit):
+        try:
+            return float(edit.text().replace(",", "."))
+        except ValueError:
+            return None
+
+    # ------------------------------------------------------------- all the lines
+    def fit_all(self):
+        """Find every line (peak finder of the calibration) in the view or the
+        whole spectrum, fit the groups of close lines one by one, then all the
+        lines together starting from these fits (the usual table follows)."""
+        if not self.active or self.spec is None:
+            return
+        x, y = self.spec["x"], self.spec["y"]
+        if self.all_scope.currentData() == "all":
+            lo, hi = float(x[0]), float(x[-1])
+            axes = self.host.figure.axes
+            if axes:                       # the fit uses the points in view
+                axes[0].set_xlim(lo, hi)
+        else:
+            lo, hi = self.view_range()
+        sel = (x >= lo) & (x <= hi)
+        if sel.sum() > MAX_FIT_POINTS:
+            self.status.setText(f"{sel.sum():,} points: zoom in (at most {MAX_FIT_POINTS:,}) "
+                                "or search in the range in view.")
+            return
+        xs, ys = x[sel], y[sel]
+        deriv = self.derivative.currentData()
+        lines, n_sat = AF.find_lines(xs, ys, deriv, self.all_snr.value(),
+                                     self.all_side.currentData(),
+                                     skip_saturated=self.all_saturated.isChecked(),
+                                     max_lines=self.all_max.value())
+        n_found = len(lines)
+        lims = [self.value_of(e) for e in (self.all_imin, self.all_imax)]
+        if deriv != 1 and any(v is not None for v in lims):     # intensity of the lines
+            lo_i = lims[0] if lims[0] is not None else -np.inf
+            hi_i = lims[1] if lims[1] is not None else np.inf
+            lines = [(p, h) for p, h in lines if lo_i <= h <= hi_i]
+        if not lines:
+            self.status.setText(f"No line found ({n_found} before the intensity limits): "
+                                "lower the SNR threshold, widen the intensity limits, or "
+                                "check the side where the lines point.")
+            return
+        args = self.fit_args()
+        if self.all_doppler.isChecked():        # start from the Doppler width
+            k = LS.doppler_factor(self.all_mass.value(), self.all_temp.value())
+            args["width"] = k * float(np.median([abs(p) for p, _h in lines]))
+        w0 = AF.start_width(xs, ys, lines, args["width"])
+        fm = args["fm"] or 0.0
+        grp = AF.groups(lines, w0, fm)
+
+        def job():
+            return AF.fit_groups(xs, ys, lines, args, w0, fm)[:3]
+        run = getattr(self.host, "run_busy", None)
+        try:
+            fitted, shared, failed = (run(f"Fitting {len(lines)} lines\u2026", job) if run
+                                      else job())
+        except Exception as e:  # noqa: BLE001
+            self.status.setText(f"Cannot fit the lines: {e}")
+            return
+        if not fitted:
+            self.status.setText("None of the lines could be fitted.")
+            return
+        # the lines as clicks, the fits of the groups as the start of the final fit
+        self.peaks = sorted(fitted, key=lambda t: t[0])
+        self.result = None
+        self._warm = {"sig": self._signature(self.fit_args()), "lines": fitted,
+                      "shared": shared}
+        self.refit()
+        note = (f"{n_found} line(s) found, {len(lines)} within the intensity limits, "
+                f"{len(grp)} group(s) fitted"
+                + (f" (starting FWHM {args['width']:.3g} {self.unit()}, Doppler)"
+                   if self.all_doppler.isChecked() else "")
+                + (f", {failed} not fitted" if failed else "")
+                + (f", {n_sat} saturated line(s) skipped" if n_sat else "") + ".")
+        self.status.setText(note + (" " + self.status.text() if self.status.text() else ""))
 
     # ------------------------------------------------------------- refits
     @staticmethod
@@ -885,7 +1123,7 @@ class FitPanel(QtWidgets.QWidget):
         for n in names:
             unit = f" ({u})" if n == "Center" or n.startswith("FWHM") else ""
             heads += [n + unit, "±"]
-        heads.append("SNR")
+        heads += ["SNR", "Check"]
         rows = []
         order = np.argsort([model.value(p, (i, "Center")) for i in range(model.n)])
         for k, i in enumerate(order):
@@ -901,8 +1139,30 @@ class FitPanel(QtWidgets.QWidget):
                     row += [f"{model.doppler * abs(c):.6g}", "Doppler"]
             snr = self.line_snr(i)
             row.append(f"{snr:.1f}" if np.isfinite(snr) else "")
+            row.append(self.line_check(i, snr))
             rows.append(row)
         return heads, rows
+
+    def line_check(self, i, snr=None):
+        """Doubtful fit of line i: width or centre not determined, weak line."""
+        r = self.result
+        model, p, err = r["model"], r["params"], r["errors"]
+        notes = []
+        x0, _amp, widths, _d, _ratio = model.peak_params(p, i)
+        w = max(abs(v) for v in widths)
+        for name in model.width_names:
+            key = ("shared", name) if model.same else (i, name)
+            if key in model.names:
+                j = model.names.index(key)
+                if not err[j] < abs(p[j]):
+                    notes.append("width?")
+                    break
+        j = model.names.index((i, "Center"))
+        if not err[j] < 0.5 * w:
+            notes.append("centre?")
+        if snr is not None and np.isfinite(snr) and snr < 3:
+            notes.append("weak")
+        return " ".join(notes)
 
     def _line_extents(self):
         """[(center, half extent)] of the fitted lines: +/- 2 FWHM (Gaussian,
@@ -1158,6 +1418,66 @@ class FitPanel(QtWidgets.QWidget):
         if text:
             QtWidgets.QApplication.clipboard().setText(text)
             self.status.setText("Results copied.")
+
+    def peak_list(self):
+        """The fitted lines for a peak list: (column names, array), one row per
+        line by center: center, ±, height (the fit at the center; the amplitude
+        for first derivatives), amplitude, ±, each width and ±, SNR."""
+        r = self.result
+        model, p, err = r["model"], r["params"], r["errors"]
+        u = self.unit()
+        names = [f"center ({u})", "center_unc", "height", "amplitude", "amplitude_unc"]
+        for w in model.width_names:
+            names += [f"{w} ({u})", f"{w}_unc"]
+        names.append("SNR")
+        rows = []
+        for i in sorted(range(model.n), key=lambda i: model.value(p, (i, "Center"))):
+            row = []
+            for n in ("Center", "Amplitude"):
+                j = model.names.index((i, n))
+                row += [p[j], err[j]]
+            c = row[0]
+            height = row[2] if model.derivative == 1 else \
+                float(LS.curve(r, np.array([c]))[0])
+            row = row[:2] + [height] + row[2:]
+            for w in model.width_names:
+                key = ("shared", w) if model.same else (i, w)
+                if key in model.names:
+                    j = model.names.index(key)
+                    row += [p[j], err[j]]
+                else:                            # Doppler width: fixed, from the center
+                    row += [model.doppler * abs(c), np.nan]
+            row.append(self.line_snr(i))
+            rows.append(row)
+        return names, np.array(rows, dtype=float).reshape(len(rows), len(names))
+
+    def default_peaks_path(self):
+        return f"peaks_{self.range_tag()}.txt"
+
+    def write_peak_list(self, path, header=()):
+        """Write the peak list (header lines first, '#' comments)."""
+        names, arr = self.peak_list()
+        lo, hi = self.result["range"]
+        head = list(header) + [f"# Peak list: line profile fit of {self.spec['label']}, "
+                               f"{lo:.10g} - {hi:.10g} {self.unit()}",
+                               f"# {self.summary_text()}", "# " + "\t".join(names)]
+        with open(path, "w", encoding="iso8859-15", errors="replace") as fh:
+            fh.write("\n".join(h.replace("\n", " ").replace("\u2013", "-").replace("\u2014", "-")
+                               for h in head) + "\n")
+            for row in arr:
+                fh.write("\t".join("nan" if not np.isfinite(v) else f"{v:.12g}"
+                                   for v in row) + "\n")
+
+    def keep_and_close(self):
+        """Save the fitted lines as a peak list (the host adds it to its files),
+        then close the tab."""
+        if self.result is None or not self.peaks:
+            self.status.setText("Nothing to keep: fit some peaks first (or Close).")
+            return
+        keep = getattr(self.host, "keep_peak_list", None)
+        if keep is not None and not keep(self):
+            return
+        self.host.tool_finished(self, False)
 
     def save_results(self):
         """The results (table), the fit trace, the residuals and each line

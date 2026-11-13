@@ -12,6 +12,7 @@ handled by matplotlib's qt_compat layer) on Windows, Linux and macOS.
 # Import
 import sys
 import os
+import copy
 import json
 import shutil
 import re
@@ -36,6 +37,7 @@ from matplotlib.backends.backend_qtagg import (
 
 from functionsPlots import read_spectrum  # noqa: E402
 import manipulations as M  # noqa: E402
+import modes as MODES  # noqa: E402
 from duplicatesPanel import DuplicatesPanel  # noqa: E402
 from baselinePanel import BaselinePanel  # noqa: E402
 from baseline import RESULT_MODES as B_RESULT_MODES, PROFILE2_SOURCES as B_PROFILE2  # noqa: E402
@@ -156,7 +158,7 @@ SPECTRUM_EXT = {".txt", ".dat", ".csv", ".tsv", ".xy", ".asc", ".spe", ".prn", "
 CATALOG_EXT = {".cat", ".mrg", ".par"}
 KINDS = ["spectrum", "amfm", "cpmmw", "dfg", "ftir_transmission", "ftir_transmittance",
          "ftir_absorbance",
-         "catalog", "simulation"]
+         "catalog", "simulation", "peaks"]
 SIM_MARK = "Simulated from catalog"     # header of the simulated traces
 KIND_LABEL = {
     "spectrum": "Spectrum",
@@ -169,12 +171,62 @@ KIND_LABEL = {
     "ftir": "FT-IR",
     "catalog": "Catalog",
     "simulation": "Simulated (catalog)",
+    "peaks": "Peak list",
 }
 KIND_UNIT = {"cpmmw": "MHz", "dfg": "cm-1", "ftir": "cm-1", "ftir_transmission": "cm-1",
              "ftir_transmittance": "cm-1", "ftir_absorbance": "cm-1"}
 # types offered when loading / in the file settings: one FT-IR entry, its
 # quantity (transmission, transmittance, absorbance) chosen separately
-CHOICE_KINDS = ["spectrum", "amfm", "cpmmw", "dfg", "ftir", "catalog", "simulation"]
+# file modes: Spectrum, catalogs and simulated traces always; the others are
+# switched on by the user (library: built-in readers and definitions; their
+# own definitions), see modes.py and Files > Modes
+MODE_CFG = {"active": list(MODES.ALWAYS), "custom": []}
+DEFS = {}                  # key -> definition (library and user's) of the definition modes
+ALWAYS_CHOICES = ("spectrum", "catalog", "simulation", "peaks")
+
+
+def apply_modes(cfg):
+    """Use a mode configuration: the definitions become file types."""
+    global MODE_CFG, DEFS
+    MODE_CFG, DEFS = cfg, MODES.definitions(cfg)
+    for key, d in DEFS.items():
+        if key not in KINDS:
+            KINDS.append(key)
+        KIND_LABEL[key] = d["name"]
+        KIND_QUANTITY[key] = ("Intensity", None)
+        if d["x"]["unit"] in UNITS:
+            KIND_UNIT[key] = d["x"]["unit"]
+        else:
+            KIND_UNIT.pop(key, None)
+
+
+def mode_active(choice):
+    return choice in ALWAYS_CHOICES or choice in MODE_CFG.get("active", [])
+
+
+def choice_kinds(extra=None):
+    """Types offered (load dialog, file settings): the active modes, plus
+    `extra` (the type of a loaded file whose mode is not active)."""
+    out = ["spectrum"] + [k for k in MODES.LIBRARY_ORDER if mode_active(k)]
+    out += [d["key"] for d in MODE_CFG.get("custom", []) if mode_active(d["key"])]
+    if extra and extra not in out and extra not in ("catalog", "simulation", "peaks"):
+        out.append(extra)
+    return out + ["catalog", "simulation", "peaks"]
+
+
+def fill_kind_combo(box, extra=None, first=None):
+    box.blockSignals(True)
+    box.clear()
+    if first is not None:
+        box.addItem(first, None)
+    for k in choice_kinds(extra):
+        box.addItem(KIND_LABEL.get(k, k), k)
+    box.blockSignals(False)
+
+
+def is_column_kind(kind):
+    """Scans read with all their columns (X and Y chosen by the user)."""
+    return kind == "dfg" or kind in DEFS
 FTIR_KINDS = ["ftir_transmission", "ftir_transmittance", "ftir_absorbance"]
 FTIR_LABEL = {"ftir_transmission": "Transmission", "ftir_transmittance": "Transmittance",
               "ftir_absorbance": "Absorbance"}
@@ -216,8 +268,16 @@ KIND_QUANTITY = {
     "ftir_absorbance": ("Absorbance", None),
     "catalog": ("Catalog intensity", None),
     "simulation": ("Simulated intensity", None),
+    "peaks": ("Peak height", None),            # fitted lines (Fit tab, Keep and close)
 }
+NOT_TRACES = ("catalog", "simulation", "peaks")     # not spectra the tools work on
+PEAK_STYLES = [                   # how a peak list is drawn (file settings)
+    ("Vertical lines (positions only)", "lines"),
+    ("Sticks from 0 to the amplitude", "amplitude"),
+    ("Sticks from the baseline to the peak", "baseline"),
+]
 ARB = "arb. u."
+RAW_X = "(raw values)"            # X column used as it is (not a frequency)
 DFG_YUNIT = "\u00b5V"              # intensity of DFG scans without a unit in the header
 Y_UNITS = [ARB, "V", "mV", "\u00b5V", "nV", "dB", "dBm"]   # choices for a file's y unit
 # catalog intensity units: Pickett (SPCAT .cat/.mrg) and HITRAN (.par)
@@ -292,7 +352,38 @@ def detect_kind(path):
     return None
 
 
-UNITS_LINE = re.compile(r"\[PlotSpectra\] Units: x ([^,\s]+)(?:, y (.+))?")
+UNITS_LINE = re.compile(r"\[PlotSpectra\] Units: x ([^,;\s]+)(?:, y ([^;]+))?"
+                        r"(?:; type: (\S+))?")
+
+
+def header_kind(path):
+    """Type written by PlotSpectra in a file it saved (None if not written)."""
+    try:
+        header, history = M.header_lines(path)
+    except (OSError, UnicodeDecodeError):
+        return None
+    for ln in reversed(history + header):
+        m = UNITS_LINE.search(ln)
+        if m:
+            return m.group(3)
+    return None
+
+
+def written_by_plotspectra(path):
+    """A result written by PlotSpectra (a units line): read as it was saved, not
+    recognised from the header it kept from its original file."""
+    return header_units(path)[0] is not None
+
+
+def kind_of_result(f, ch, dlg=None):
+    """Type of a result written from file f (the type the result is loaded as)."""
+    if getattr(dlg, "result_kind", None):
+        return dlg.result_kind
+    if f.kind == "amfm" and "X1" in ch:
+        return "amfm"
+    if f.kind.startswith("ftir") or f.kind == "cpmmw":
+        return f.kind
+    return "spectrum"           # spectra, DFG, TOPO and calculator results: two columns
 
 
 def header_units(path):
@@ -308,12 +399,18 @@ def header_units(path):
     return None, None
 
 
-def units_header(header, f):
-    """The header of a file written by PlotSpectra, with its units (read back
-    when the file is loaded again): '## [PlotSpectra] Units: x cm-1, y uV'."""
+def units_header(header, f, kind=None, yunit="auto"):
+    """The header of a file written by PlotSpectra, with its units and type
+    (read back when the file is loaded again):
+    '## [PlotSpectra] Units: x cm-1, y uV; type: spectrum'."""
     header = [ln for ln in header if not UNITS_LINE.search(ln)]
-    yu = None if f.kind == "amfm" else main_series(f)[1]
-    line = f"{M.HISTORY} Units: x {f.unit}" + (f", y {yu}" if yu and yu != ARB else "")
+    kind = kind or f.kind
+    if yunit == "auto":
+        yunit = None if f.kind == "amfm" or kind in ("ftir_transmittance",
+                                                     "ftir_absorbance") \
+            else main_series(f)[1]
+    line = (f"{M.HISTORY} Units: x {f.unit}" + (f", y {yunit}" if yunit and yunit != ARB
+                                                 else "") + f"; type: {kind}")
     return header + [line]
 
 
@@ -658,7 +755,7 @@ def write_converted(f, dst, out_path):
             out.append(_fmt_width(float(convert_freq([v], src, dst)[0])) + ln[13:])
         text = "\n".join(out)          # no comment line: SPCAT files have no header
     else:
-        if f.kind == "dfg":
+        if is_column_kind(f.kind):
             keys = [c[0] for c in f.columns]
             arr = np.column_stack([c[3] for c in f.columns])
             i = keys.index(f.xcol)
@@ -762,7 +859,46 @@ def read_cpmmw(path):
     return arr[:, 0], arr[:, 1]
 
 
+def first_lines_and_columns(path, n=400):
+    """(first lines, column names of the header) of a file, for the detection."""
+    try:
+        with open(path, "r", encoding="iso8859-15") as fh:
+            lines = [ln.rstrip("\r\n") for _i, ln in zip(range(n), fh)]
+    except OSError:
+        return [], []
+    try:
+        names = find_column_names(lines)
+    except Exception:  # noqa: BLE001
+        names = []
+    return lines, names
+
+
 def guess_kind(path):
+    """Type of a file: an active mode defined by the user or the library
+    (detection rules), else from the extension and the content (see
+    _guess_builtin); a type whose mode is not active falls back on Spectrum.
+    Returns (kind, extension_known)."""
+    kind = detect_kind(path)
+    if kind != "catalog" and written_by_plotspectra(path):
+        written = header_kind(path)            # read back as it was saved
+        if written in KINDS and written not in ("catalog",):
+            return written, True
+        if is_simulation(path):
+            return "simulation", True
+        k = _guess_builtin(path)[0]
+        return (k if k in ("amfm", "cpmmw") or k.startswith("ftir") else "spectrum"), True
+    if kind != "catalog" and DEFS:
+        lines, names = first_lines_and_columns(path)
+        for key, d in DEFS.items():
+            if mode_active(key) and MODES.matches(d, path, lines, names):
+                return key, True
+    kind, known = _guess_builtin(path)
+    if not mode_active(choice_kind(kind)):
+        kind = "spectrum"          # (all the columns of a table, X and Y chosen)
+    return kind, known
+
+
+def _guess_builtin(path):
     """Type from the extension, then from the content: a DFG column header means
     a DFG scan, more than two columns (frequency + intensity) an AM/FM lock-in
     spectrum. Returns (kind, extension_known)."""
@@ -934,6 +1070,11 @@ class DataFile:
         self.columns = []
         self.xcol, self.ycol = xcol, ycol
         self.xraw = False
+        self.col_units = {}       # X columns given a frequency unit by the user (no unit in
+                                  # their header, e.g. "wn_mean" in cm-1)
+        # peak lists: drawn as lines, amplitude sticks or baseline-to-peak sticks
+        self.peak_style = "lines"
+        self.peak_height = self.peak_amp = np.array([])
 
     def load(self):
         if self.kind == "amfm":
@@ -957,8 +1098,20 @@ class DataFile:
                     default_columns(self.columns)[1]
             self.set_columns(self.xcol, self.ycol)
             freq, inten = self.freq, self.intensity
+        elif self.kind in DEFS:          # a mode defined by the user or the library
+            d = DEFS[self.kind]
+            self.columns = read_named_columns(self.path)
+            keys = [c[0] for c in self.columns]
+            dx, dy = default_columns(self.columns)
+            if self.xcol not in keys:
+                self.xcol = d["x"]["column"] if d["x"]["column"] in keys else dx
+            if self.ycol not in keys:
+                self.ycol = d["y"]["column"] if d["y"]["column"] in keys else dy
+            self.set_columns(self.xcol, self.ycol)
+            freq, inten = self.freq, self.intensity
         elif self.kind == "spectrum" and not is_lockin_file(self.path) and (
-                count_columns(self.path) > 2 or has_column_names(self.path)):
+                count_columns(self.path) > 2 or (has_column_names(self.path)
+                                                 and not written_by_plotspectra(self.path))):
             self.columns = read_named_columns(self.path)   # all columns, X and Y chosen
             keys = [c[0] for c in self.columns]
             dx, dy = default_columns(self.columns)
@@ -976,6 +1129,15 @@ class DataFile:
                     inten = np.concatenate([[first[col]], inten])
         elif self.kind == "catalog":
             freq, inten = read_catalog(self.path)
+        elif self.kind == "peaks":        # peak list: center, ±, height, ...
+            _h, arr = read_columns(self.path)
+            arr = arr.reshape(len(arr), -1)
+            freq = arr[:, 0]
+            inten = arr[:, 2] if arr.shape[1] > 2 else arr[:, 1] if arr.shape[1] > 1 \
+                else np.zeros(len(arr))
+            self.peak_height = np.asarray(inten, dtype=float)
+            # amplitude: from the baseline (height - amplitude) to the peak
+            self.peak_amp = arr[:, 3] if arr.shape[1] > 3 else self.peak_height
         elif self.kind == "simulation":   # trace simulated from a catalog
             header, arr = read_columns(self.path)
             freq, inten = arr[:, 0], arr[:, 1]
@@ -1009,9 +1171,12 @@ class DataFile:
         self.freq, self.intensity = (x, y) if ok.all() else (x[ok], y[ok])
         _k, name, cunit = self.column(xcol)[:3]
         unit = COLUMN_FREQ_UNIT.get(cunit)
-        if unit is None and not cunit and FREQ_COLUMN_NAME.match(name or ""):
-            unit = self.given_unit if self.given_unit in UNITS else KIND_UNIT.get(self.kind,
-                                                                                    "MHz")
+        rule = MODES.column_unit(DEFS[self.kind], xcol) if self.kind in DEFS else None
+        if self.col_units.get(xcol) in UNITS:          # the user's choice for this column
+            unit = self.col_units[xcol]
+        elif unit is None and not cunit and (FREQ_COLUMN_NAME.match(name or "") or rule in UNITS):
+            unit = self.given_unit if self.given_unit in UNITS else \
+                rule if rule in UNITS else KIND_UNIT.get(self.kind, "MHz")
         self.xraw = unit is None
         self.unit = unit or DataFile.raw_unit
 
@@ -1049,6 +1214,9 @@ class DataFile:
             if self.kind == "dfg" and not u and not re.search(r"time|temp|freq", q or "",
                                                               re.IGNORECASE):
                 u = DFG_YUNIT            # the lock-in signal of the DFG scans, in µV
+            if self.kind in DEFS and not u:     # unit rules of the mode
+                r = MODES.column_unit(DEFS[self.kind], self.ycol)
+                u = r if r and r not in UNITS else None
         elif self.kind == "simulation":
             q = getattr(self, "sim_quantity", q)
         if not self.yunit and (not u or u == ARB) and self.kind != "amfm":
@@ -1082,11 +1250,15 @@ class DataFile:
             "sources": [g.path for g in self.sources],
             "norm_offset": self.norm_offset,
         }
+        if self.kind == "peaks":
+            d["peak_style"] = self.peak_style
         if self.kind == "amfm":
             d["channels_shown"] = self.channels_shown
             d["angles"] = self.angles
         if self.columns:
             d["xcol"], d["ycol"] = self.xcol, self.ycol
+            if self.col_units:
+                d["col_units"] = dict(self.col_units)
         if project_dir:
             try:
                 d["rel_path"] = os.path.relpath(self.path, project_dir)
@@ -1359,7 +1531,7 @@ def fit_ylim(assignments, xmin, xmax):
             m = (x >= lo) & (x <= hi)
             if np.any(m):
                 ys.append(y[m])
-                if f.kind == "catalog":
+                if f is not None and f.kind == "catalog":
                     ys.append(np.array([f._plot_base]))
         if ys:
             ys = np.concatenate(ys)
@@ -1439,6 +1611,127 @@ def make_text_icon(text, color):
     return QtGui.QIcon(pix)
 
 
+# logo: a spectrum (white) on a dark blue rounded square, one line fitted (magenta)
+LOGO_BG = ("#14324f", "#2a6f97")
+LOGO_FIT = "#DC267F"
+
+
+def logo_spectrum(n=200):
+    """Points (0-1 units, y up) of the trace of the logo."""
+    x = np.linspace(0.12, 0.88, n)
+    y = 0.30 + 0.03 * np.sin(x * 9.0)
+    for c, h, w in ((0.30, 0.22, 0.012), (0.47, 0.50, 0.010), (0.58, 0.16, 0.010),
+                    (0.72, 0.36, 0.011)):
+        y = y + h * np.exp(-((x - c) / w) ** 2 / 2)
+    return x, y
+
+
+def logo_fit(n=80):
+    """The fitted profile of the logo (under the strongest line, a bit wider)."""
+    xf = np.linspace(0.38, 0.56, n)
+    return xf, 0.30 + 0.47 * np.exp(-((xf - 0.47) / 0.021) ** 2 / 2)
+
+
+def make_app_icon(size=256):
+    """The PlotSpectra logo as a QIcon (drawn: no image file needed)."""
+    pix = QtGui.QPixmap(size, size)
+    pix.fill(qenum(Qt, "GlobalColor", "transparent"))
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(qenum(QtGui.QPainter, "RenderHint", "Antialiasing"))
+    r = QtCore.QRectF(size * 0.04, size * 0.04, size * 0.92, size * 0.92)
+    grad = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+    grad.setColorAt(0, QtGui.QColor(LOGO_BG[0]))
+    grad.setColorAt(1, QtGui.QColor(LOGO_BG[1]))
+    p.setPen(qenum(Qt, "PenStyle", "NoPen"))
+    p.setBrush(QtGui.QBrush(grad))
+    p.drawRoundedRect(r, size * 0.2, size * 0.2)
+    pt = lambda x, y: QtCore.QPointF(size * x, size * (1 - y))        # noqa: E731
+    # fitted Gaussian under the strongest line
+    xf, yf = logo_fit()
+    p.setPen(QtGui.QPen(QtGui.QColor(LOGO_FIT), size * 0.045,
+                        qenum(Qt, "PenStyle", "SolidLine"), qenum(Qt, "PenCapStyle", "RoundCap"),
+                        qenum(Qt, "PenJoinStyle", "RoundJoin")))
+    p.drawPolyline(QtGui.QPolygonF([pt(a, b) for a, b in zip(xf, yf)]))
+    x, y = logo_spectrum()
+    p.setPen(QtGui.QPen(QtGui.QColor("white"), size * 0.028,
+                        qenum(Qt, "PenStyle", "SolidLine"), qenum(Qt, "PenCapStyle", "RoundCap"),
+                        qenum(Qt, "PenJoinStyle", "RoundJoin")))
+    p.drawPolyline(QtGui.QPolygonF([pt(a, b) for a, b in zip(x, y)]))
+    # axes
+    p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 150), size * 0.018,
+                        qenum(Qt, "PenStyle", "SolidLine"), qenum(Qt, "PenCapStyle", "RoundCap")))
+    p.drawLine(pt(0.12, 0.18), pt(0.88, 0.18))
+    p.drawLine(pt(0.12, 0.18), pt(0.12, 0.86))
+    p.end()
+    return QtGui.QIcon(pix)
+
+
+DESKTOP_ID = "plotspectra"       # desktop entry / application id (dock icon on Linux)
+
+
+def _logo_file(name):
+    """A logo file next to the program, or where pip installed it (None if absent)."""
+    import site
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (os.path.join(here, "logo"),
+              os.path.join(sys.prefix, "share", "plotspectra", "logo"),
+              os.path.join(site.USER_BASE or "", "share", "plotspectra", "logo")):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def install_desktop_entry():
+    """Linux: the desktop entry and the icons of PlotSpectra in the user's
+    folders (~/.local/share), so that the dock and the applications menu show
+    the logo (GNOME / Wayland take the icon from the desktop entry, not from
+    the window). Written only when missing or different; errors are ignored."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        share = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        icons = os.path.join(share, "icons", "hicolor")
+        for sub, name, size in (("scalable", "plotspectra.svg", None),
+                                ("256x256", "plotspectra_256.png", 256),
+                                ("48x48", "plotspectra_48.png", 48)):
+            ext = os.path.splitext(name)[1]
+            dst = os.path.join(icons, sub, "apps", DESKTOP_ID + ext)
+            src = _logo_file(name)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if src is not None:
+                if not os.path.isfile(dst) or read_bytes(src) != read_bytes(dst):
+                    shutil.copyfile(src, dst)
+            elif size and not os.path.isfile(dst):        # drawn by the program
+                make_app_icon(size).pixmap(size, size).save(dst)
+        launcher = shutil.which("plotspectra")
+        if launcher:
+            cmd = f'"{launcher}"'
+        else:
+            cmd = f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+        text = ("[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name={APP_NAME}\n"
+                "Comment=Plot, process, calibrate and fit spectra\n"
+                f"Exec={cmd} %F\n"
+                f"Icon={DESKTOP_ID}\n"
+                "Terminal=false\n"
+                "Categories=Science;Physics;\n"
+                f"StartupWMClass={DESKTOP_ID}\n")
+        apps = os.path.join(share, "applications")
+        os.makedirs(apps, exist_ok=True)
+        path = os.path.join(apps, DESKTOP_ID + ".desktop")
+        old = None
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                old = fh.read()
+        if old != text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+    except Exception:  # noqa: BLE001  (an icon is not worth an error)
+        pass
+
+
 def color_swatch(color, kind):
     """Small icon in the file list showing the color and the file type."""
     pix = QtGui.QPixmap(18, 18)
@@ -1450,6 +1743,12 @@ def color_swatch(color, kind):
     if kind == "catalog":
         for x, h in ((3, 10), (7, 5), (10, 14), (14, 7)):
             p.drawLine(x, 16, x, 16 - h)
+    elif kind == "peaks":             # full-height dashed lines, as on the plot
+        pen.setStyle(qenum(Qt, "PenStyle", "DashLine"))
+        pen.setWidth(1)
+        p.setPen(pen)
+        for x in (4, 9, 14):
+            p.drawLine(x, 1, x, 17)
     else:
         xs = np.linspace(1, 17, 20)
         ys = 9 - 6 * np.sin((xs - 1) / 16 * 3 * np.pi) * np.exp(-((xs - 9) / 6) ** 2)
@@ -1487,7 +1786,7 @@ class LoadOptionsDialog(QtWidgets.QDialog):
         top = QtWidgets.QHBoxLayout()
         top.addWidget(QtWidgets.QLabel("Type for all files:"))
         self.all_kind = QtWidgets.QComboBox()
-        self.all_kind.addItems(["(per file)"] + [KIND_LABEL[k] for k in CHOICE_KINDS])
+        fill_kind_combo(self.all_kind, first="(per file)")
         self.all_kind.setToolTip("Give all the files this type (e.g. DFG), with its default unit")
         self.all_kind.currentIndexChanged.connect(self._set_all_kinds)
         top.addWidget(self.all_kind)
@@ -1508,10 +1807,11 @@ class LoadOptionsDialog(QtWidgets.QDialog):
         header.setSectionResizeMode(2, qenum(QtWidgets.QHeaderView, "ResizeMode", "ResizeToContents"))
         self.table.verticalHeader().setVisible(False)
 
-        self.kind_boxes, self.unit_boxes = [], []
+        self.kind_boxes, self.unit_boxes, self.guessed = [], [], []
         any_unknown = False
         for row, path in enumerate(paths):
             kind, known = guess_kind(path)
+            self.guessed.append(kind)
             name = QtWidgets.QTableWidgetItem(os.path.basename(path))
             name.setToolTip(path)
             name.setFlags(name.flags() & ~qenum(Qt, "ItemFlag", "ItemIsEditable"))
@@ -1522,8 +1822,8 @@ class LoadOptionsDialog(QtWidgets.QDialog):
             self.table.setItem(row, 0, name)
 
             kbox = QtWidgets.QComboBox()
-            kbox.addItems([KIND_LABEL[k] for k in CHOICE_KINDS])
-            kbox.setCurrentIndex(CHOICE_KINDS.index(choice_kind(kind)))
+            fill_kind_combo(kbox, extra=choice_kind(kind))
+            kbox.setCurrentIndex(max(0, kbox.findData(choice_kind(kind))))
             kbox.setToolTip("FT-IR: transmission, transmittance or absorbance from the file "
                             "name; change it in the file settings (Files tab) or Files menu")
             self.table.setCellWidget(row, 1, kbox)
@@ -1535,11 +1835,11 @@ class LoadOptionsDialog(QtWidgets.QDialog):
             self.table.setCellWidget(row, 2, ubox)
             self.unit_boxes.append(ubox)
             kbox.currentIndexChanged.connect(
-                lambda i, p=path, u=ubox: self._kind_changed(p, CHOICE_KINDS[i], u))
+                lambda i, p=path, u=ubox, b=kbox: self._kind_changed(p, b.itemData(i), u))
         layout.addWidget(self.table)
 
-        note = ("The type is detected from the extension; files with more than two columns "
-                "are loaded as AM/FM spectra. Change the type to force another one.")
+        note = ("The type is detected from the active modes (Files \u203a Modes), the "
+                "extension and the content. Change the type to force another one.")
         if any_unknown:
             note += "\n⚠ marks files with an unknown extension (loaded as spectrum by default)."
         lbl = QtWidgets.QLabel(note)
@@ -1553,9 +1853,12 @@ class LoadOptionsDialog(QtWidgets.QDialog):
             unit_box.setCurrentText(default_unit(path, kind))
 
     def _set_all_kinds(self, index):
-        if index > 0:          # (the unit of each file follows its type)
+        key = self.all_kind.itemData(index)
+        if key is not None:     # (the unit of each file follows its type)
             for box in self.kind_boxes:
-                box.setCurrentIndex(index - 1)
+                j = box.findData(key)
+                if j >= 0:
+                    box.setCurrentIndex(j)
 
     def _set_all_units(self, unit):
         if unit in UNITS:
@@ -1564,10 +1867,298 @@ class LoadOptionsDialog(QtWidgets.QDialog):
 
     def results(self):
         out = []
-        for path, k, u in zip(self.paths, self.kind_boxes, self.unit_boxes):
-            kind = CHOICE_KINDS[k.currentIndex()]
-            out.append((path, ftir_kind(path) if kind == "ftir" else kind, u.currentText()))
+        for path, k, u, g in zip(self.paths, self.kind_boxes, self.unit_boxes, self.guessed):
+            kind = k.currentData() or "spectrum"
+            if kind == "ftir":           # the detected FT-IR type (e.g. written in the file)
+                kind = g if g in FTIR_KINDS else ftir_kind(path)
+            out.append((path, kind, u.currentText()))
         return out
+
+
+class ModeEditDialog(QtWidgets.QDialog):
+    """A mode defined by the user: how its files are recognised, the default X
+    and Y columns and the units of the columns."""
+
+    def __init__(self, definition=None, columns=None, parent=None, title="File mode"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        base = dict(definition or {})
+        given_name = base.get("name") or ""
+        base["key"], base["name"] = base.get("key") or "_", given_name or "_"
+        d = MODES._clean(base) or MODES._clean({"key": "_", "name": "_"})
+        form = QtWidgets.QFormLayout(self)
+        self.name = QtWidgets.QLineEdit(given_name)
+        self.name.setPlaceholderText("e.g. TOPO")
+        form.addRow("Name:", self.name)
+        self.description = QtWidgets.QLineEdit(d.get("description", ""))
+        form.addRow("Description:", self.description)
+        lab = QtWidgets.QLabel("<b>Recognised by</b> (every criterion given must hold)")
+        form.addRow(lab)
+        self.first = QtWidgets.QLineEdit(d.get("detect", {}).get("first_lines", ""))
+        self.first.setPlaceholderText("text of the first lines, e.g. # TOPO scan")
+        self.first.setToolTip(f"Searched in the first {MODES.DETECT_LINES} lines of the file "
+                              "(case ignored)")
+        form.addRow("Text in the first lines:", self.first)
+        self.regex = QtWidgets.QCheckBox("regular expression")
+        self.regex.setChecked(bool(d.get("detect", {}).get("regex")))
+        form.addRow("", self.regex)
+        self.ext = QtWidgets.QLineEdit(", ".join(d.get("detect", {}).get("extensions", [])))
+        self.ext.setPlaceholderText("e.g. .csv (empty: any)")
+        form.addRow("Extensions:", self.ext)
+        self.cols = QtWidgets.QLineEdit(", ".join(d.get("detect", {}).get("columns", [])))
+        self.cols.setPlaceholderText("column names that must be present, e.g. wn_mean")
+        form.addRow("Columns:", self.cols)
+        lab = QtWidgets.QLabel("<b>Plotted by default</b>")
+        form.addRow(lab)
+        names = list(columns or [])
+
+        def col_box(value):
+            b = QtWidgets.QComboBox()
+            b.setEditable(True)
+            b.addItems(names)
+            b.setCurrentText(value)
+            return b
+        self.xcol = col_box(d.get("x", {}).get("column", ""))
+        self.xunit = QtWidgets.QComboBox()
+        self.xunit.addItem("(not a frequency: raw values)", "")
+        for u in UNITS:
+            self.xunit.addItem(u, u)
+        self.xunit.setCurrentIndex(max(0, self.xunit.findData(d.get("x", {}).get("unit", ""))))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.xcol, 1)
+        row.addWidget(self.xunit)
+        form.addRow("X column, unit:", row)
+        self.ycol = col_box(d.get("y", {}).get("column", ""))
+        self.yunit = QtWidgets.QComboBox()
+        self.yunit.setEditable(True)
+        self.yunit.addItems([""] + [u for u in Y_UNITS if u != ARB])
+        self.yunit.setCurrentText(d.get("y", {}).get("unit", ""))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.ycol, 1)
+        row.addWidget(self.yunit)
+        form.addRow("Y column, unit:", row)
+        self.rules = QtWidgets.QPlainTextEdit("\n".join(f"{p} = {u}" for p, u in d.get("units", [])))
+        self.rules.setPlaceholderText("one rule per line: column name pattern = unit\n"
+                                      "e.g. ^fine_in_\\d+_mean$ = V")
+        self.rules.setToolTip("Units of the columns without a unit in their header (regular "
+                              "expressions on the column names). A frequency or wavelength "
+                              "unit (cm-1, MHz, nm...) makes the column usable as X in that unit.")
+        self.rules.setMaximumHeight(90)
+        form.addRow("Column units:", self.rules)
+        self.error = QtWidgets.QLabel()
+        self.error.setStyleSheet("color: #c0392b;")
+        self.error.setWordWrap(True)
+        form.addRow(self.error)
+        buttons = ok_cancel_buttons(self)
+        form.addRow(buttons)
+        self._key = (definition or {}).get("key")
+        self.result_definition = None
+        self.resize(560, 0)
+
+    def accept(self):
+        rules = []
+        for ln in self.rules.toPlainText().splitlines():
+            if not ln.strip():
+                continue
+            pat, sep, unit = ln.rpartition("=")
+            if not sep or not pat.strip() or not unit.strip():
+                self.error.setText(f"Column units: write \u201cpattern = unit\u201d ({ln!r}).")
+                return
+            rules.append([pat.strip(), unit.strip()])
+        d = {"key": self._key or "_", "name": self.name.text().strip(),
+             "description": self.description.text().strip(),
+             "detect": {"first_lines": self.first.text().strip(),
+                        "regex": self.regex.isChecked(),
+                        "extensions": [e for e in re.split(r"[,;\s]+", self.ext.text()) if e],
+                        "columns": [c for c in re.split(r"[,;]+", self.cols.text())
+                                    if c.strip()]},
+             "x": {"column": self.xcol.currentText().strip(),
+                   "unit": self.xunit.currentData() or ""},
+             "y": {"column": self.ycol.currentText().strip(),
+                   "unit": self.yunit.currentText().strip()},
+             "units": rules}
+        try:
+            self.result_definition = MODES.validate(d)
+        except ValueError as e:
+            self.error.setText(str(e))
+            return
+        super().accept()
+
+
+class ModesDialog(QtWidgets.QDialog):
+    """Files > File modes: switch the modes of the library on or off, define
+    your own (also from the file selected), edit or delete them. Saved in
+    modes.json (config folder of PlotSpectra)."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("File modes")
+        self.cfg = copy.deepcopy(MODE_CFG)
+        lay = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(
+            "The kinds of files offered when loading and recognised automatically. "
+            "Spectrum (any table: X and Y columns chosen), catalogs and simulated traces "
+            "are always there. Tick the modes you use; add your own.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Mode", "Origin", "Description"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.itemSelectionChanged.connect(self._selection)
+        self.tree.itemDoubleClicked.connect(lambda _i, _c: self.edit())
+        lay.addWidget(self.tree, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.b_new = QtWidgets.QPushButton("New mode\u2026")
+        self.b_new.clicked.connect(self.new)
+        self.b_from = QtWidgets.QPushButton("From the selected file\u2026")
+        self.b_from.setToolTip("A mode made from the file selected in the Files list: its "
+                               "first line, its columns and the X / Y columns and units "
+                               "chosen for it")
+        self.b_from.clicked.connect(self.from_file)
+        self.b_edit = QtWidgets.QPushButton("Edit\u2026")
+        self.b_edit.clicked.connect(self.edit)
+        self.b_del = QtWidgets.QPushButton("Delete")
+        self.b_del.clicked.connect(self.delete)
+        for b in (self.b_new, self.b_from, self.b_edit, self.b_del):
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+        path = QtWidgets.QLabel(f"Saved in {MODES.config_path()}")
+        path.setTextInteractionFlags(qenum(Qt, "TextInteractionFlag", "TextSelectableByMouse"))
+        path.setEnabled(False)
+        path.setWordWrap(True)
+        lay.addWidget(path)
+        lay.addWidget(ok_cancel_buttons(self))
+        self.resize(760, 420)
+        self._fill()
+
+    def _fill(self, select=None):
+        self.tree.clear()
+        checked = qenum(Qt, "CheckState", "Checked")
+        unchecked = qenum(Qt, "CheckState", "Unchecked")
+        it = QtWidgets.QTreeWidgetItem(["Spectrum", "always", "Any table: all its columns, "
+                                        "X and Y chosen in the file settings"])
+        it.setFlags(it.flags() & ~qenum(Qt, "ItemFlag", "ItemIsUserCheckable"))
+        it.setCheckState(0, checked)
+        it.setDisabled(True)
+        self.tree.addTopLevelItem(it)
+        for key, name, origin, desc in MODES.all_modes(self.cfg):
+            it = QtWidgets.QTreeWidgetItem([name, origin, desc])
+            it.setFlags(it.flags() | qenum(Qt, "ItemFlag", "ItemIsUserCheckable"))
+            it.setCheckState(0, checked if key in self.cfg["active"] else unchecked)
+            it.setData(0, qenum(Qt, "ItemDataRole", "UserRole"), key)
+            it.setToolTip(2, desc)
+            self.tree.addTopLevelItem(it)
+            if key == select:
+                self.tree.setCurrentItem(it)
+        for c in range(2):
+            self.tree.resizeColumnToContents(c)
+        self._selection()
+
+    def _active_from_tree(self):
+        role = qenum(Qt, "ItemDataRole", "UserRole")
+        checked = qenum(Qt, "CheckState", "Checked")
+        active = list(MODES.ALWAYS)
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            key = it.data(0, role)
+            if key and it.checkState(0) == checked:
+                active.append(key)
+        self.cfg["active"] = active
+
+    def _current_custom(self):
+        it = self.tree.currentItem()
+        key = it.data(0, qenum(Qt, "ItemDataRole", "UserRole")) if it else None
+        return next((d for d in self.cfg["custom"] if d["key"] == key), None)
+
+    def _selection(self):
+        mine = self._current_custom() is not None
+        self.b_edit.setEnabled(mine)
+        self.b_del.setEnabled(mine)
+        f = self.main.current_file()
+        self.b_from.setEnabled(f is not None and f.kind not in NOT_TRACES)
+
+    def _add(self, d):
+        self._active_from_tree()
+        d["key"] = MODES.make_key(d["name"], {x["key"] for x in self.cfg["custom"]}
+                                  | set(MODES.definitions({})))
+        self.cfg["custom"].append(d)
+        self.cfg["active"].append(d["key"])          # a new mode is used at once
+        self._fill(select=d["key"])
+
+    def new(self):
+        dlg = ModeEditDialog(None, parent=self, title="New file mode")
+        if dialog_accepted(dlg):
+            self._add(dlg.result_definition)
+
+    def from_file(self):
+        f = self.main.current_file()
+        if f is None:
+            return
+        lines, names = first_lines_and_columns(f.path)
+        keys = [c[0] for c in f.columns] or names
+        first = next((ln.strip() for ln in lines if ln.strip()), "")
+        first = re.sub(r"\s*\d{4}-\d\d-\d\d.*$", "", first)      # (date, time of the scan)
+        if split_numbers(first):
+            first = ""
+        xcol, ycol = (f.xcol, f.ycol) if f.columns else ("", "")
+        rules = []
+        for key in keys:
+            unit = f.column(key)[2] if f.columns else None
+            if key == xcol and not f.xraw and not unit:
+                rules.append([f"^{re.escape(key)}$", f.unit])
+        yq = f.quantity()[1]
+        d = {"key": "_", "name": "",
+             "description": f"Made from {os.path.basename(f.path)}",
+             "detect": {"first_lines": first, "regex": False,
+                        "extensions": [] if first else [os.path.splitext(f.path)[1].lower()],
+                        "columns": [c for c in (xcol, ycol) if c]},
+             "x": {"column": xcol, "unit": "" if f.xraw else f.unit},
+             "y": {"column": ycol, "unit": yq if yq and yq != ARB else ""},
+             "units": rules}
+        dlg = ModeEditDialog(d, columns=keys, parent=self, title="New file mode from a file")
+        if dialog_accepted(dlg):
+            self._add(dlg.result_definition)
+
+    def edit(self):
+        d = self._current_custom()
+        if d is None:
+            return
+        cols = []
+        f = self.main.current_file()
+        if f is not None and f.columns:
+            cols = [c[0] for c in f.columns]
+        dlg = ModeEditDialog(d, columns=cols, parent=self, title=f"Edit {d['name']}")
+        if dialog_accepted(dlg):
+            self._active_from_tree()
+            new = dlg.result_definition
+            new["key"] = d["key"]
+            self.cfg["custom"] = [new if x["key"] == d["key"] else x for x in self.cfg["custom"]]
+            self._fill(select=d["key"])
+
+    def delete(self):
+        d = self._current_custom()
+        if d is None:
+            return
+        if QtWidgets.QMessageBox.question(
+                self, "File modes", f"Delete the mode \u201c{d['name']}\u201d?\nFiles already "
+                "loaded with it keep their columns until they are loaded again.") != \
+                qenum(QtWidgets.QMessageBox, "StandardButton", "Yes"):
+            return
+        self._active_from_tree()
+        self.cfg["custom"] = [x for x in self.cfg["custom"] if x["key"] != d["key"]]
+        self.cfg["active"] = [k for k in self.cfg["active"] if k != d["key"]]
+        self._fill()
+
+    def accept(self):
+        self._active_from_tree()
+        try:
+            MODES.save(self.cfg)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, "File modes", f"Cannot save the modes:\n{e}")
+            return
+        super().accept()
 
 
 class IntensitiesDialog(QtWidgets.QDialog):
@@ -1806,7 +2397,8 @@ class ManipulateDialog(QtWidgets.QDialog):
         super().__init__(main)
         self.main = main
         self.setWindowTitle(title)
-        self.candidates = [f for f in main.files if f.kind != "catalog" and f.freq.size]
+        self.candidates = [f for f in main.files if f.kind not in ("catalog", "peaks")
+                           and f.freq.size]
         self.results = []
         self.info = ""
         self._auto_path = True
@@ -3085,8 +3677,8 @@ class CorrectBaselinePanel(BaselinePanel):
         self.main, self.file_of, self.results, self._hide = main, {}, [], []
 
     def items(self):
-        files = [f for f in self.main.files if f.kind != "catalog" and f.freq.size
-                 and not (f.processed and not f.visible)]
+        files = [f for f in self.main.files if f.kind not in ("catalog", "peaks")
+                 and f.freq.size and not (f.processed and not f.visible)]
         self.file_of, items = {}, []
         for i, f in enumerate(files):
             if f.kind == "amfm":     # every lock-in column, same settings
@@ -3103,6 +3695,10 @@ class CorrectBaselinePanel(BaselinePanel):
     def selected(self):
         return self._hide
 
+    def mode_defaults(self, kind):
+        d = DEFS.get(kind)
+        return dict(d.get("baseline") or {}) if d else {}
+
     @staticmethod
     def describe(s):
         if s.get("method") == "slices":
@@ -3115,7 +3711,8 @@ class CorrectBaselinePanel(BaselinePanel):
                           if src in ("min", "max") else "") if s["width2"] else "")
                     + ", result " + (s.get("custom", "") if s["mode"] == "custom" else
                                      B_RESULT_MODES[s["mode"]].replace(chr(0x2212), "-"))
-                    + f", lines {s['lines']}, first guess percentile {s['percentile']:g}, "
+                    + f", lines {s['lines']}, first guess percentile {s['percentile']:g} "
+                    f"over x {s.get('coarse', 10):g} the width, "
                     f"rejection {s['k']:g} x noise, profile #1 widened +/- {s.get('widen', 0):g} x line width"
                     + (f", peak-finder lines masked +/- {s['fwhm_n']:g} FWHM"
                        if s["mask_lines"] else ""))
@@ -3136,7 +3733,10 @@ class CorrectBaselinePanel(BaselinePanel):
         if s["n_last"]:
             disc.append(f"{s['n_last']} last")
         disc += [f"{lo:.6f}-{hi:.6f} MHz" for lo, hi in s["windows"]]
-        return "Baseline correction: " + text + (f"; discarded {', '.join(disc)}" if disc else "")
+        jumps = s.get("jumps") or []
+        return ("Baseline correction: " + text + (f"; discarded {', '.join(disc)}" if disc else "")
+                + ("; separate baselines on each side of the jumps at "
+                   + ", ".join(f"{j:.6f}" for j in jumps) + " MHz" if jumps else ""))
 
     def prepare(self):
         """Build the results from the decisions; False if there is nothing to save.
@@ -3236,7 +3836,7 @@ class CalibrateRefPanel(CalibratePanel):
 
     def spectrum(self):
         f = self.main.current_file()
-        if f is None or f.kind in ("catalog", "simulation") or not f.freq.size:
+        if f is None or f.kind in NOT_TRACES or not f.freq.size:
             return None
         self.file = f
         x = from_mhz(f.freq_mhz, "cm-1")
@@ -3246,6 +3846,35 @@ class CalibrateRefPanel(CalibratePanel):
 
     def reference_folder(self):
         return REFERENCE_DIR
+
+    def peak_lists(self):
+        """Peak lists of the Files list (those of this spectrum first) and the
+        ones saved next to the spectrum (Processed/<name>_peaks_*.txt)."""
+        f = self.file
+        if f is None:
+            return []
+        out, seen = [], set()
+        loaded = sorted((g for g in self.main.files if g.kind == "peaks"),
+                        key=lambda g: f not in g.sources)
+        for g in loaded:
+            out.append((g.label + (" (this spectrum)" if f in g.sources else ""), g.path))
+            seen.add(g.path)
+        d = processed_dir(f.path)
+        stem = os.path.splitext(os.path.basename(f.path))[0] + "_peaks"
+        if os.path.isdir(d):
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                if name.startswith(stem) and p not in seen and os.path.isfile(p) \
+                        and header_kind(p) == "peaks":
+                    out.append((f"{name} (file)", p))
+        return out
+
+    def read_peak_list(self, path):
+        g = next((h for h in self.main.files if h.path == path and h.kind == "peaks"), None)
+        if g is None:
+            g = DataFile(path, "peaks", default_unit(path, "peaks"))
+            g.load()
+        return from_mhz(g.freq_mhz, "cm-1"), np.asarray(g.intensity, dtype=float)
 
     def selected(self):
         return self._hide
@@ -3260,16 +3889,20 @@ class CalibrateRefPanel(CalibratePanel):
         info = [f"Calibration with references: f_cal = f (1 - slope) - intercept, "
                 f"slope = {slope:.9e}, intercept = {intercept:.9e} cm-1",
                 f"  references: {'; '.join(refs)}",
-                f"  peaks: SNR >= {self.snr.value():g}, window {self.window.value()}, "
-                f"refined: {self.refine.isChecked()}, intensity {self.int_low.text()} - "
+                (f"  peaks: {self.centre_text()}, " if self.source.currentData() else
+                 f"  peaks: SNR >= {self.snr.value():g}, window {self.window.value()}, "
+                 f"centres: {self.centre_text()}, ")
+                + f"intensity {self.int_low.text()} - "
                 f"{self.int_high.text()}, {self.f_low.text()} - {self.f_high.text()} cm-1",
-                f"  fit: tolerance {self.tol.text()}, intercept = 0: {self.zero.isChecked()}, "
-                f"outliers > {self.outlier.value():g} sigma: {fit['rejected']} rejected, "
+                f"  fit: tolerance {self.tol.text()}, correction: "
+                f"{K.CORRECTIONS.get(fit.get('model'), fit.get('model'))}, "
+                f"outliers > {self.outlier.value():g} sigma (MAD) from the median: "
+                f"{fit['rejected']} rejected, "
                 f"{len(fit['final']['mp'])} matches kept, sigma {fit['sigma']:.3e} cm-1"]
         targets = [self.file]
         if self.apply_others.isChecked():
             targets += [g for g in self.main.files if g.visible and g is not self.file
-                        and g.kind not in ("catalog", "simulation")]
+                        and g.kind not in NOT_TRACES]
         self.results, self._hide = [], []
         for f in targets:
             t = trace_of(f)
@@ -3304,7 +3937,7 @@ class LineFitPanel(FitPanel):
 
     def spectrum(self):
         f = self.main.current_file()
-        if f is None or f.kind in ("catalog", "simulation") or not f.freq.size:
+        if f is None or f.kind in NOT_TRACES or not f.freq.size:
             self.file = None
             return None
         self.file = f
@@ -3330,6 +3963,13 @@ class LineFitPanel(FitPanel):
         if self.file is not None and from_dfg(self.file):
             return (0.01, 2)
         return None
+
+    def default_peaks_path(self):
+        if self.file is None:
+            return super().default_peaks_path()
+        stem = os.path.splitext(os.path.basename(self.file.path))[0]
+        return os.path.join(processed_dir(self.file.path),
+                            f"{stem}_peaks_{self.range_tag()}.txt")
 
     def header_harmonic(self):
         """AM/FM files: 'Harmonic mode : 2F' (first lock-in, channels X1 Y1) or
@@ -3371,7 +4011,7 @@ class LineFitPanel(FitPanel):
     def draw(self, keep_view=False, rescale=None):
         cur = self.main.current_file()
         if self.active and cur is not None and cur is not self.file \
-                and cur.kind not in ("catalog", "simulation"):
+                and cur.kind not in NOT_TRACES:
             self.open()                          # another spectrum selected: start again
             return
         super().draw(keep_view, rescale)
@@ -3390,7 +4030,8 @@ class CleanDuplicatesPanel(DuplicatesPanel):
         self.main, self.file_of, self.results, self._hide = main, {}, [], []
 
     def spectra_list(self):
-        files = [f for f in self.main.files if f.kind != "catalog" and f.freq.size]
+        files = [f for f in self.main.files if f.kind not in ("catalog", "peaks")
+                 and f.freq.size]
         all_amfm = bool(files) and all(f.kind == "amfm" for f in files)
         self.file_of, spectra = {}, []
         for i, f in enumerate(files):
@@ -3556,6 +4197,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QtCore.QSettings(APP_NAME, APP_NAME)
+        # file modes: an installation used before keeps all the library modes
+        apply_modes(MODES.load(existing_user=bool(self.settings.allKeys())))
 
         # plot state
         self.files = []
@@ -3630,6 +4273,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_intensities = act("Select &intensities (AM/FM)…", self.select_intensities,
                                    QtGui.QKeySequence("Ctrl+I"),
                                    tip="Choose X, Y and/or R intensities of AM/FM spectra")
+        self.act_modes = act("File &modes\u2026", self.edit_modes,
+                             tip="The kinds of files offered and recognised: add modes from "
+                                 "the library or define your own")
         self.act_convert = act("&Convert file units\u2026", self.convert_file, None,
                                tip="Save a copy of the selected file in another unit")
         self.act_save_file = act("Save &file as\u2026", self.save_file_as, None,
@@ -3746,6 +4392,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction(self.act_load)
         m.addAction(self.act_intensities)
         m.addAction(self.act_convert)
+        m.addAction(self.act_modes)
         self.ftir_menu = m.addMenu("FT-IR &type")
         self.ftir_menu.setToolTipsVisible(True)
         group = QtGui.QActionGroup(self) if hasattr(QtGui, "QActionGroup") \
@@ -3965,7 +4612,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_label.editingFinished.connect(self._on_sel_label)
         f.addRow("Label:", self.sel_label)
         self.sel_kind = QtWidgets.QComboBox()
-        self.sel_kind.addItems([KIND_LABEL[k] for k in CHOICE_KINDS])
+        fill_kind_combo(self.sel_kind)
         self.sel_kind.currentIndexChanged.connect(self._on_sel_kind)
         f.addRow("Type:", self.sel_kind)
         self.sel_ftir = QtWidgets.QComboBox()
@@ -3977,7 +4624,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_ftir_label = QtWidgets.QLabel("FT-IR type:")
         f.addRow(self.sel_ftir_label, self.sel_ftir)
         self.sel_unit = QtWidgets.QComboBox()
-        self.sel_unit.addItems(UNITS)
+        self.sel_unit.addItems([RAW_X] + UNITS)
         self.sel_unit.currentTextChanged.connect(self._on_sel_unit)
         unit_row = QtWidgets.QWidget()
         hl = QtWidgets.QHBoxLayout(unit_row)
@@ -3995,6 +4642,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sel_yunit.currentTextChanged.connect(
             lambda u: self._set_sel_attr("yunit", None if u == "auto" else u))
         f.addRow("Y unit:", self.sel_yunit)
+        self.sel_peaks = QtWidgets.QComboBox()
+        for text, key in PEAK_STYLES:
+            self.sel_peaks.addItem(text, key)
+        self.sel_peaks.setToolTip(
+            "Peak list: vertical lines at the centers over the whole height; sticks from 0 "
+            "to the fitted amplitude (own scale, on the right); or sticks from the fitted "
+            "baseline to the top of each peak (over the spectrum, same scale)")
+        self.sel_peaks.currentIndexChanged.connect(
+            lambda i: self._set_sel_attr("peak_style", self.sel_peaks.itemData(i)))
+        self.sel_peaks_label = QtWidgets.QLabel("Show peaks as:")
+        f.addRow(self.sel_peaks_label, self.sel_peaks)
         # DFG: which columns are plotted
         self.sel_xcol = QtWidgets.QComboBox()
         self.sel_ycol = QtWidgets.QComboBox()
@@ -4445,14 +5103,21 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sel_name.setText(os.path.basename(f.path).replace("_", "_\u200b"))
             self.sel_name.setToolTip(f.path)
             self.sel_label.setText(f.label)
-            self.sel_kind.setCurrentIndex(CHOICE_KINDS.index(choice_kind(f.kind)))
+            fill_kind_combo(self.sel_kind, extra=choice_kind(f.kind))
+            self.sel_kind.blockSignals(True)
+            self.sel_kind.setCurrentIndex(max(0, self.sel_kind.findData(choice_kind(f.kind))))
+            self.sel_kind.blockSignals(False)
             self.sel_ftir.setCurrentIndex(max(0, self.sel_ftir.findData(f.kind)))
-            self.sel_unit.setCurrentText(f.unit)
-            self.sel_unit.setEnabled(not f.xraw)
-            self.sel_unit.setToolTip("The X column is not a frequency: plotted as it is"
-                                     if f.xraw else "")
+            self._show_sel_unit(f)
             self.sel_yunit.setCurrentText(f.yunit or "auto")
-            self.sel_yunit.setEnabled(f.kind != "catalog")
+            self.sel_yunit.setEnabled(f.kind not in ("catalog", "peaks"))
+        is_peaks = f is not None and f.kind == "peaks"
+        self.sel_peaks.setVisible(is_peaks)
+        self.sel_peaks_label.setVisible(is_peaks)
+        if is_peaks:
+            self.sel_peaks.blockSignals(True)
+            self.sel_peaks.setCurrentIndex(max(0, self.sel_peaks.findData(f.peak_style)))
+            self.sel_peaks.blockSignals(False)
         show_dfg = f is not None and bool(f.columns)
         for w in (self.sel_xcol, self.sel_ycol, self.sel_xcol_label, self.sel_ycol_label,
                   self.dfg_all_check):
@@ -4514,10 +5179,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.schedule_redraw()
         self._update_ftir_widgets()
 
+    def edit_modes(self, checked=None):
+        dlg = ModesDialog(self)
+        if dialog_accepted(dlg):
+            apply_modes(dlg.cfg)
+            self._show_file_settings(self.current_file())
+            n = len(dlg.cfg["active"]) - len(MODES.ALWAYS)
+            self.statusBar().showMessage(f"File modes saved: {n} mode(s) besides Spectrum.", 5000)
+
     def _on_sel_kind(self, idx):
         f = self.current_file()
-        new = CHOICE_KINDS[idx]
-        if f is None or new == choice_kind(f.kind):
+        new = self.sel_kind.itemData(idx)
+        if f is None or new is None or new == choice_kind(f.kind):
             return
         old, old_unit = f.kind, f.unit
         f.kind = ftir_kind(f.path) if new == "ftir" else new
@@ -4582,7 +5255,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if dlg.load_new.isChecked():
             g = DataFile(out, f.kind, dst, color=self._next_color(), yunit=f.yunit,
                          channels_shown=f.channels_shown,
-                         xcol=f"{f.column(f.xcol)[1]}({dst})" if f.kind == "dfg" else None,
+                         xcol=(f"{f.column(f.xcol)[1]}({dst})" if is_column_kind(f.kind)
+                               else None),
                          ycol=f.ycol)
             try:
                 g.load()
@@ -4609,22 +5283,46 @@ class MainWindow(QtWidgets.QMainWindow):
             keys = [c[0] for c in g.columns]
             x_changed |= xcol in keys and xcol != g.xcol
             g.set_columns(xcol if xcol in keys else g.xcol, ycol if ycol in keys else g.ycol)
-        self.sel_unit.blockSignals(True)
-        self.sel_unit.setCurrentText(f.unit)
-        self.sel_unit.setEnabled(not f.xraw)
-        self.sel_unit.blockSignals(False)
+        self._show_sel_unit(f)
         if x_changed:              # a different X quantity: show its full range
             self.xrange_mhz = None
         self._refresh_list(select=self.current_file())
         self.redraw()
 
+    def _show_sel_unit(self, f):
+        """File unit: the frequency unit of X; a column without a unit in its
+        header (e.g. "wn_mean") is plotted as raw values or given a unit."""
+        self.sel_unit.blockSignals(True)
+        self.sel_unit.setCurrentText(RAW_X if f.xraw else f.unit)
+        self.sel_unit.setEnabled(not f.xraw or bool(f.columns))
+        self.sel_unit.setToolTip(
+            "The X column is not known as a frequency: plotted as it is. Choose its unit "
+            "(e.g. cm-1) to use it as a frequency axis." if f.xraw else
+            "Unit of the X values in the file (choose another one if it is wrong)")
+        self.sel_unit.blockSignals(False)
+
     def _on_sel_unit(self, unit):
         f = self.current_file()
-        if f is not None:
+        if f is None:
+            return
+        if f.columns:                 # a column of a table: remembered for this column
+            if unit == RAW_X:
+                f.col_units.pop(f.xcol, None)
+            else:
+                f.col_units[f.xcol] = unit
+            if unit != RAW_X:
+                f.given_unit = unit
+            f.set_columns(f.xcol, f.ycol)
+            self.xrange_mhz = None
+            self._show_sel_unit(f)
+        elif unit != RAW_X:
             f.unit = unit
             f.given_unit = unit
-            self._refresh_list(select=self.current_file())
-            self.schedule_redraw()
+        else:
+            self._show_sel_unit(f)
+            return
+        self._refresh_list(select=self.current_file())
+        self.schedule_redraw()
 
     def _on_sel_color(self):
         f = self.current_file()
@@ -4741,12 +5439,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
         elif panel in (self.cal_panel, self.fit_panel):
             f = self.current_file()
-            if f is None or f.kind in ("catalog", "simulation"):
+            if f is None or f.kind in NOT_TRACES:
                 QtWidgets.QMessageBox.information(self, "Calibrate",
                                                   "Select the spectrum to calibrate in the "
                                                   "Files list first.")
                 return
-        elif not any(f.kind not in ("catalog", "simulation") for f in self.files):
+        elif not any(f.kind not in NOT_TRACES for f in self.files):
             QtWidgets.QMessageBox.information(self, "Manipulate", "Load spectra first.")
             return
         index = next(i for i, p in self.tool_tabs.items() if p is panel)
@@ -4789,7 +5487,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def manipulate(self, dialog_cls):
         """Run a Manipulate dialog, then commit its results."""
-        if not any(f.kind != "catalog" for f in self.files):
+        if not any(f.kind not in ("catalog", "peaks") for f in self.files):
             QtWidgets.QMessageBox.information(self, "Manipulate", "Load spectra first.")
             return
         dlg = dialog_cls(self)
@@ -4823,8 +5521,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     if f.kind == "amfm" and "X1" in ch else ["I"]
                 try:
                     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-                    M.write_table(path, units_header(header, f), from_mhz(x, f.unit), ch,
-                                  names)
+                    M.write_table(path, units_header(header, f, kind_of_result(f, ch, dlg)),
+                                  from_mhz(x, f.unit), ch, names)
                 except OSError as e:
                     raise OSError(f"Cannot save {path}:\n{e}") from None
                 record["disk"][path][1] = read_bytes(path)
@@ -4861,14 +5559,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         made = []
         for f, path, amfm_columns, srcs in new:
+            kind = kind_of_result(f, {"X1": 1} if amfm_columns else {}, dlg)
             if getattr(dlg, "result_kind", None):
-                kind, yunit = dlg.result_kind, None
-            elif f.kind == "amfm" and amfm_columns:
-                kind, yunit = "amfm", f.yunit
-            elif f.kind.startswith("ftir") or f.kind == "cpmmw":
-                kind, yunit = f.kind, f.yunit
+                yunit = None
+            elif kind in ("amfm", "cpmmw") or kind.startswith("ftir"):
+                yunit = f.yunit
             else:                 # spectra, DFG and calculator results: two columns
-                kind = "spectrum"
                 u = main_series(f)[1]
                 yunit = f.yunit or (u if u != ARB else None)
             g = DataFile(path, kind, f.unit, color=self._next_color(made),
@@ -4892,6 +5588,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.redraw()
         if errors:
             QtWidgets.QMessageBox.warning(self, "Manipulate", "\n".join(errors))
+
+    def keep_peak_list(self, panel):
+        """Fit tab, Keep and close: write the fitted lines as a peak list next to
+        the spectrum (Processed folder) and add it to the files (vertical lines);
+        the spectrum stays as it is. False: not saved (the tab stays open)."""
+        src = panel.file
+        path = panel.default_peaks_path()
+        if os.path.exists(path) and QtWidgets.QMessageBox.question(
+                self, "Keep the peak list", f"Overwrite?\n{path}") != \
+                qenum(QtWidgets.QMessageBox, "StandardButton", "Yes"):
+            return False
+        yunit = (panel.spec or {}).get("yunit")
+        line = (f"{M.HISTORY} Units: x {panel.unit()}"
+                + (f", y {yunit}" if yunit and yunit != ARB else "") + "; type: peaks")
+        before = read_bytes(path)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            panel.write_peak_list(path, [line])
+        except (OSError, ValueError) as e:
+            QtWidgets.QMessageBox.critical(self, "Keep the peak list", f"Cannot save {path}:\n{e}")
+            return False
+        record = {"name": "Keep peak list", "disk": {path: [before, read_bytes(path)]},
+                  "added": [], "hidden": []}
+        g = next((h for h in self.files if h.path == os.path.abspath(path)), None)
+        if g is not None:                    # already in the list: read again
+            g.unit = panel.unit()
+            errors = [e for _f, e in self._load_all([g]) if e]
+        else:
+            g = DataFile(path, "peaks", panel.unit(), color=self._next_color(), yunit=None)
+            g.label = f"{src.label} peaks" if src is not None else g.label
+            g.sources = [src] if src is not None else []
+            errors = [e for _f, e in self._load_all([g]) if e]
+            if not errors:
+                self.files.append(g)
+                record["added"].append(g)
+        self.push_undo(record)
+        self._refresh_list(select=src if src in self.files else None)
+        self.statusBar().showMessage(f"Peak list saved: {path}", 6000)
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Keep the peak list", "\n".join(errors))
+        return True
 
     def run_busy(self, text, func, *args):
         """Run func(*args) in a worker thread so that the window keeps answering
@@ -5070,7 +5807,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.redraw()
 
     def _update_range_labels(self):
-        shown = [f for f in self.files if f.visible and f.kind != "catalog" and f.freq.size]
+        shown = [f for f in self.files if f.visible and f.kind not in ("catalog", "peaks")
+                 and f.freq.size]
         units = {f.column(f.xcol)[2] or "" for f in shown if f.xraw}
         unit = self.display_unit
         if shown and all(f.xraw for f in shown):     # e.g. temperature scans
@@ -5511,8 +6249,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     ha="center", va="center", color="0.5", transform=ax.transAxes)
             return [], []
 
+        # peak lists: vertical lines over the whole height of the plot (no y scale)
+        peak_lists = [f for f in visible if f.kind == "peaks"]
         raw = []  # (file, channel name, index of the channel in the file, x, y, (quantity, unit))
         for f in visible:
+            if f.kind == "peaks":
+                continue
             x = from_mhz(f.freq_mhz, dunit)
             for j, (name, y) in enumerate(f.series()):
                 raw.append((f, name, j, x, y, f.quantity(name)))
@@ -5554,6 +6296,11 @@ class MainWindow(QtWidgets.QMainWindow):
             xlim = range_from_mhz(*self.xrange_mhz, dunit)
         elif raw:
             xlim = (min(np.nanmin(r[3]) for r in raw), max(np.nanmax(r[3]) for r in raw))
+        elif peak_lists:
+            xs = [from_mhz(f.freq_mhz, dunit) for f in peak_lists]
+            lo, hi = min(np.nanmin(v) for v in xs), max(np.nanmax(v) for v in xs)
+            pad = 0.05 * (hi - lo) if hi > lo else 0.5
+            xlim = (lo - pad, hi + pad)
         else:
             xlim = (0.0, 1.0)
         if xlim[0] == xlim[1]:
@@ -5584,7 +6331,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f._plot_base = f.norm_offset if norm else f.offset
             y = y + f.norm_offset if norm else y * f.scale + f.offset
             data.append((f, name, j, x, y, label))
-        if not data:
+        if not data and not peak_lists:
             fig.set_layout_engine(None)
             ax = fig.add_subplot()
             ax.set_axis_off()
@@ -5613,7 +6360,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return [(d[0], d[3], d[4]) for d in items]
 
         assignments = []  # (axis, [(f, x, y), ...])
-        if self.stacked or self.stack_by_type:
+        if (self.stacked or self.stack_by_type) and data:
             def cat_like(f):    # catalogs and the traces simulated from them
                 return f.kind in ("catalog", "simulation")
 
@@ -5702,8 +6449,63 @@ class MainWindow(QtWidgets.QMainWindow):
                 assignments.append((cax, series(catalogs)))
             ax.set_ylabel(ylabel if spectra else cat_label)
 
+        # peak lists on every panel of spectra (dashed lines at the centers)
+        panels_of_peaks = axes if (self.stacked or self.stack_by_type) and data else axes[:1]
+        amp_ax, amp_vals, amp_units = None, [], set()
+        stick_spans = []           # (axis, x, base, top) of baseline-to-peak sticks
+        for f in peak_lists:
+            x = from_mhz(f.freq_mhz, dunit)
+            style = f.peak_style if f.peak_amp.size == x.size else "lines"
+            if style == "baseline" and norm:      # (no baseline in the normalized views)
+                style = "lines"
+            if style == "amplitude":       # own scale: on the right, over the spectra
+                if amp_ax is None:
+                    amp_ax = axes[0].twinx() if data else axes[0]
+                    if data:
+                        twins.append(amp_ax)
+                amp = f.peak_amp * f.scale
+                a = amp_ax.vlines(x, 0, amp, colors=f.color, linewidth=self.linewidth,
+                                  label=f.label)
+                artists[a] = f
+                amp_vals.append(amp)
+                amp_units.add(f.quantity()[1])
+                continue
+            for k, ax in enumerate(panels_of_peaks):
+                label = f.label if k == 0 else "_nolegend_"
+                if style == "baseline":    # fitted baseline -> top of the peak, data scale
+                    top = f.peak_height * f.scale + f.offset
+                    base = (f.peak_height - f.peak_amp) * f.scale + f.offset
+                    a = ax.vlines(x, base, top, colors=f.color, linewidth=self.linewidth,
+                                  label=label)
+                    stick_spans.append((ax, x, base, top))
+                else:
+                    a = ax.vlines(x, 0, 1, transform=ax.get_xaxis_transform(), colors=f.color,
+                                  linewidth=0.8 * self.linewidth, linestyles="--", label=label)
+                artists[a] = f
+        if amp_ax is not None:
+            v = np.concatenate(amp_vals)
+            lo, hi = min(0.0, float(np.nanmin(v))), max(0.0, float(np.nanmax(v)))
+            pad = 0.05 * (hi - lo) if hi > lo else 1.0
+            amp_ax.set_ylim(lo - pad, hi + pad)
+            unit = amp_units.pop() if len(amp_units) == 1 else None
+            amp_ax.set_ylabel(axis_label("Peak amplitude", unit))
+        if not data and amp_ax is not axes[0]:     # only peak lists: their own y range
+            ys = [np.r_[(f.peak_height - f.peak_amp) * f.scale + f.offset,
+                        f.peak_height * f.scale + f.offset]
+                  for f in peak_lists if f.peak_style == "baseline" and not norm
+                  and f.peak_amp.size == f.freq.size]
+            if ys:
+                v = np.concatenate(ys)
+                lo, hi = float(np.nanmin(v)), float(np.nanmax(v))
+                pad = 0.05 * (hi - lo) if hi > lo else 1.0
+                axes[0].set_ylim(lo - pad, hi + pad)
+                axes[0].set_ylabel(axis_label(*peak_lists[0].quantity()))
+            else:
+                axes[0].set_ylim(0, 1)
+                axes[0].set_yticks([])
+                axes[0].set_ylabel("")
         axes[0].set_xlim(*xlim)
-        stacked = self.stacked or self.stack_by_type
+        stacked = (self.stacked or self.stack_by_type) and bool(data)
         xlabel_ax = axes[-1 if stacked else 0]
         axes = axes + twins
         for ax in axes:   # plain frequencies, never "+1.4e5" offsets or scientific notation
@@ -5718,6 +6520,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if fig is self.figure:
             self._artist_files = artists
+        for ax, x, base, top in stick_spans:   # the whole sticks in view (a fit can be
+            for k, (bx, items) in enumerate(assignments):   # deeper than the points)
+                if bx is ax and data:
+                    assignments[k] = (bx, items + [(None, x, base), (None, x, top)])
         fit_ylim(assignments, *xlim)
         for ax in axes:
             if not ax.get_ylabel().startswith(KIND_QUANTITY["catalog"][0]):  # already scaled
@@ -5862,7 +6668,9 @@ class MainWindow(QtWidgets.QMainWindow):
                          channels_shown=fd.get("channels_shown"), angles=fd.get("angles"),
                          yunit=fd.get("yunit"), xcol=fd.get("xcol"), ycol=fd.get("ycol"))
             f.processed = fd.get("processed", False)
+            f.col_units = dict(fd.get("col_units", {}))
             f.norm_offset = fd.get("norm_offset", 0.0)
+            f.peak_style = fd.get("peak_style", "lines")
             f._source_paths = fd.get("sources", [])
             try:
                 f.load()
@@ -6028,6 +6836,10 @@ def main():
     use_point_decimals()
     install_error_handler()
     app.setApplicationName(APP_NAME)
+    app.setWindowIcon(make_app_icon())
+    if hasattr(app, "setDesktopFileName"):       # Wayland app id = the desktop entry
+        app.setDesktopFileName(DESKTOP_ID)
+    install_desktop_entry()
     app.setOrganizationName(APP_NAME)
     win = MainWindow()
     win.show()

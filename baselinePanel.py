@@ -103,6 +103,44 @@ class BaselinePanel(QtWidgets.QWidget):
         f.addWidget(b_reset, 3, 0, 1, 3)
         lay.addWidget(g)
 
+        # sudden steps of the signal: the parts on each side get their own baseline
+        g = QtWidgets.QGroupBox("Jumps (signal steps)")
+        gl = QtWidgets.QVBoxLayout(g)
+        row = QtWidgets.QHBoxLayout()
+        b_detect = QtWidgets.QPushButton("Detect")
+        b_detect.setToolTip("Find the sudden steps of the signal level: the medians of the "
+                            f"{B.JUMP_WINDOW} points on each side differ by more than "
+                            f"{B.JUMP_K:g} x the noise and the minimum step below, the step "
+                            "happens over two points and the signal is flat just before "
+                            "and after it (not a line edge)")
+        b_detect.clicked.connect(lambda: self.detect_jumps(recompute=True))
+        self.b_mark = QtWidgets.QPushButton("Mark on the plot")
+        self.b_mark.setCheckable(True)
+        self.b_mark.setToolTip("Click on the plot where the signal jumps (right click: "
+                               "remove the nearest jump)")
+        self.b_mark.toggled.connect(self.toggle_mark)
+        b_clear = QtWidgets.QPushButton("Clear")
+        b_clear.clicked.connect(self.clear_jumps)
+        for b in (b_detect, self.b_mark, b_clear):
+            row.addWidget(b)
+        gl.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Minimum step:"))
+        self.jump_rel = QtWidgets.QDoubleSpinBox()
+        self.jump_rel.setRange(0.1, 100)
+        self.jump_rel.setDecimals(1)
+        self.jump_rel.setValue(100 * B.JUMP_MIN_REL)
+        self.jump_rel.setSuffix(" % of the signal")
+        self.jump_rel.setToolTip("Smaller steps are not detected (the baseline follows them)")
+        row.addWidget(self.jump_rel, 1)
+        gl.addLayout(row)
+        self.jump_info = QtWidgets.QLabel()
+        self.jump_info.setWordWrap(True)
+        gl.addWidget(self.jump_info)
+        lay.addWidget(g)
+        self.jumps = []           # positions (MHz) of the jumps of the current file
+        self._mark_cid = None
+
         g = QtWidgets.QGroupBox("Baseline")
         gl = QtWidgets.QVBoxLayout(g)
         row = QtWidgets.QHBoxLayout()
@@ -253,6 +291,19 @@ class BaselinePanel(QtWidgets.QWidget):
                           "are ignored (as the outlier removal of the Savitzky-Golay method)")
         self.k.valueChanged.connect(lambda _v: self.changed())
         f.addRow("Reject lines above (\u00d7 noise):", self.k)
+        self.coarse = QtWidgets.QDoubleSpinBox()
+        self.coarse.setRange(1.0, 50.0)
+        self.coarse.setDecimals(1)
+        self.coarse.setValue(B.COARSE_FACTOR)
+        self.coarse.setPrefix("\u00d7 ")
+        self.coarse.setSuffix(" the width")
+        self.coarse.setKeyboardTracking(False)
+        self.coarse.setToolTip(
+            "The first guess of the baseline is made on slices this many times wider "
+            "(FT-IR: 10). Baselines with fast fringes need a smaller value (2-3), else no "
+            "slice keeps enough points")
+        self.coarse.valueChanged.connect(lambda _v: self.changed())
+        f.addRow("First guess over:", self.coarse)
         self.widen = QtWidgets.QDoubleSpinBox()
         self.widen.setRange(0, 20)
         self.widen.setDecimals(1)
@@ -443,8 +494,14 @@ class BaselinePanel(QtWidgets.QWidget):
         for w in widgets:
             w.blockSignals(True)
         self.method.setCurrentIndex(1 if kind.startswith("ftir") else 0)
-        self.lines.setCurrentIndex(1 if kind in ("ftir_transmittance", "ftir_transmission")
-                                   else 0)
+        down = kind in ("ftir_transmittance", "ftir_transmission")
+        if not kind.startswith("ftir"):          # other files: from the data (dips or peaks)
+            y = np.asarray(it["ch"][it["plot"]], dtype=float)
+            y = y[np.isfinite(y)]
+            if y.size > 20:
+                med = float(np.median(y))
+                down = med - float(np.percentile(y, 0.5)) > float(np.percentile(y, 99.5)) - med
+        self.lines.setCurrentIndex(1 if down else 0)
         self.src2.setCurrentIndex(self.src2.findData("slices"))   # default: smoothed slices
         if unit != self.unit:            # new unit: default widths
             xs = np.asarray(it.get("xs", it["x"]), dtype=float)
@@ -458,8 +515,57 @@ class BaselinePanel(QtWidgets.QWidget):
             self.width2_label.setText(f"Profile #2 width{label}:")
         for w in widgets:
             w.blockSignals(False)
+        self._apply_mode_defaults(self.mode_defaults(kind))
         self._show_method()
         self._show_shift()
+
+    def mode_defaults(self, kind):
+        """Baseline settings of the file mode (host: e.g. TOPO scans), {} if none."""
+        return {}
+
+    def _apply_mode_defaults(self, d):
+        """The baseline settings of the file mode; for a file without them, the
+        settings used before the last such file come back (they do not carry
+        over to the files of other kinds)."""
+        combos = {"method": self.method, "mode": self.mode, "lines": self.lines,
+                  "profile2": self.src2}
+        spins = {"width1": self.width1, "width2": self.width2, "percentile": self.percentile,
+                 "k": self.k, "widen": self.widen, "coarse": self.coarse, "window": self.win}
+        saved = getattr(self, "_before_mode", None)
+        if not d:
+            if saved:                      # back to the settings of the other files
+                self._before_mode = None
+                skip = {"method", "lines", "_unit"} | (
+                    {"width1", "width2"} if saved.get("_unit") != self.unit else set())
+                keep = {k: v for k, v in saved.items() if k not in skip}
+                self._apply_mode_defaults_values(keep, combos, spins)
+            return
+        if saved is None:
+            self._before_mode = {**{n: b.currentData() for n, b in combos.items()},
+                                 **{n: sp.value() for n, sp in spins.items()},
+                                 "mask_lines": self.mask_lines.isChecked(), "_unit": self.unit}
+        self._apply_mode_defaults_values(d, combos, spins)
+
+    def _apply_mode_defaults_values(self, d, combos, spins):
+        for name, box in combos.items():
+            if name in d and box.findData(d[name]) >= 0:
+                box.blockSignals(True)
+                box.setCurrentIndex(box.findData(d[name]))
+                box.blockSignals(False)
+        for name, spin in spins.items():
+            if name in d:
+                spin.blockSignals(True)
+                spin.setValue(type(spin.value())(d[name]))
+                spin.blockSignals(False)
+        if "width1" in d and "width2" not in d:
+            self.width2.blockSignals(True)
+            self.width2.setValue(B.SECOND_FACTOR * float(d["width1"]))
+            self.width2.blockSignals(False)
+        if "mask_lines" in d:
+            self.mask_lines.blockSignals(True)
+            self.mask_lines.setChecked(bool(d["mask_lines"]))
+            self.mask_lines.blockSignals(False)
+        self._show_custom()
 
     def set_enabled(self):
         k = self.key() if self.active else None
@@ -478,7 +584,9 @@ class BaselinePanel(QtWidgets.QWidget):
 
     def show_file(self):
         self.cancel_windows()
+        self.cancel_mark()
         self.discard = {"first": 0, "last": 0, "windows": []}
+        self.jumps = []
         k = self.key()
         if k is None:      # all done: save (if anything was corrected), back to the display
             self.result = self.preview = None
@@ -492,7 +600,12 @@ class BaselinePanel(QtWidgets.QWidget):
             s = d["settings"]
             self.discard = {"first": s["n_first"], "last": s["n_last"],
                             "windows": list(s["windows"])}
+            self.jumps = list(s.get("jumps", []))
         self.defaults_for(self.items_by_key[k])
+        if not (d and d != "skip"):
+            self.detect_jumps(recompute=False)       # proposed at once (Clear to ignore)
+        else:
+            self._show_jumps()
         self.set_enabled()
         self.recompute(rescale=True)
 
@@ -500,6 +613,7 @@ class BaselinePanel(QtWidgets.QWidget):
         s = {"window": B.ensure_odd(self.win.value()), "poly": B.DEFAULT_POLY,
              "outlier": self.outlier.value(), "n_first": self.discard["first"],
              "n_last": self.discard["last"], "windows": list(self.discard["windows"]),
+             "jumps": sorted(self.jumps),
              "straight": self.straight.isChecked(),
              "anchor_first": self.anchor_first.isChecked(),
              "anchor_last": self.anchor_last.isChecked(),
@@ -512,6 +626,7 @@ class BaselinePanel(QtWidgets.QWidget):
                       "env_shift": self.env_shift.value(),
                       "lines": self.lines.currentData(), "percentile": self.percentile.value(),
                       "k": self.k.value(), "widen": self.widen.value(),
+                      "coarse": self.coarse.value(),
                       "mask_lines": self.mask_lines.isChecked(),
                       "fwhm_n": self.fwhm_n.value(), "mode": self.mode.currentData(),
                       "custom": self.custom.text().strip(),
@@ -546,12 +661,22 @@ class BaselinePanel(QtWidgets.QWidget):
                     ratio_note = ("<br><span style='color:#b9770e'>The baseline is close to or "
                                   "below zero: I/I0 is not meaningful here (e.g. lock-in "
                                   "derivative spectra); subtract it instead.</span>")
+            seg_note = ""
+            if pv.get("segments"):
+                failed = pv.get("failed") or []
+                seg_note = f"<br>{pv['segments']} parts (jumps), each its own baseline."
+                if failed:
+                    seg_note += (f"<br><span style='color:#b9770e'>{len(failed)} part(s) got a "
+                                 f"straight line instead: {failed[0]}"
+                                 + (" (try a smaller \u201cFirst guess over\u201d)"
+                                    if s["method"] == "slices" else "") + "</span>")
             if s["method"] == "slices":
                 self.status.setText(
-                    f"{len(x)}/{len(it['x'])} points kept; profile #1: {pv['nodes']} slices, "
-                    f"{pv['outliers']} line point(s) ignored"
-                    + (f", {pv['masked']} masked by the peak finder" if s["mask_lines"] else "")
-                    + "." + ratio_note)
+                    f"{len(x)}/{len(it['x'])} points kept; profile #1: {pv.get('nodes', 0)} "
+                    f"slices, {pv.get('outliers', 0)} line point(s) ignored"
+                    + (f", {pv.get('masked', 0)} masked by the peak finder"
+                       if s["mask_lines"] else "")
+                    + "." + seg_note + ratio_note)
             else:
                 text = (f"{len(x)}/{len(it['x'])} points kept, "
                         f"{pv['outliers']} outlier point(s) interpolated.")
@@ -560,7 +685,7 @@ class BaselinePanel(QtWidgets.QWidget):
                     text += (f"<br><span style='color:#b9770e'>The lines span up to {wide} "
                              f"points, too many for a window of {win}: the baseline follows "
                              f"them. Use a window of at least {_odd(5 * wide)} points.</span>")
-                self.status.setText(text + ratio_note)
+                self.status.setText(text + seg_note + ratio_note)
         except (ValueError, np.linalg.LinAlgError) as e:
             self.result = self.preview = None
             if s.get("mode") == "custom" and not self._check_custom():
@@ -577,6 +702,8 @@ class BaselinePanel(QtWidgets.QWidget):
         """Vertical range of the curves of `ax` between lo and hi (x), 4 % margins."""
         ymin, ymax = np.inf, -np.inf
         for line in ax.get_lines():
+            if line.get_gid() == "jump":     # (drawn over the whole height: not data)
+                continue
             x = np.asarray(line.get_xdata(), dtype=float)
             y = np.asarray(line.get_ydata(), dtype=float)
             sel = (x >= min(lo, hi)) & (x <= max(lo, hi)) & np.isfinite(y)
@@ -643,6 +770,10 @@ class BaselinePanel(QtWidgets.QWidget):
             for lo, hi in self.discard["windows"]:
                 a, b = self.host.to_display(np.array([lo, hi]))
                 ax1.axvspan(min(a, b), max(a, b), color="red", alpha=0.15)
+            for j in self.jumps:                     # separate baselines on each side
+                xj = float(self.host.to_display(np.array([j]))[0])
+                for ax in (ax1, ax2):
+                    ax.axvline(xj, color="darkorange", linewidth=1.2, linestyle="--", gid="jump")
             if ax1.get_legend_handles_labels()[0]:
                 ax1.legend(fontsize="small", loc="upper right")
             ax1.set_ylabel("Intensity")
@@ -710,6 +841,74 @@ class BaselinePanel(QtWidgets.QWidget):
         self.discard["windows"].append((lo, hi))
         self.recompute(rescale=False)
 
+    # ------------------------------------------------------------- jumps
+    def _show_jumps(self):
+        if not self.jumps:
+            self.jump_info.setText("No jump: one baseline for the whole spectrum.")
+            return
+        xs = sorted(float(v) for v in self.host.to_display(np.array(self.jumps)))
+        du = getattr(self.host, "display_unit", "")
+        u = f" {du}" if du else ""
+        self.jump_info.setText(f"{len(xs)} jump(s) at " + ", ".join(f"{v:.8g}" for v in xs)
+                               + f"{u}: a separate baseline on each side.")
+
+    def detect_jumps(self, recompute=True):
+        k = self.key()
+        if k is None:
+            return
+        it = self.items_by_key[k]
+        found = B.find_jumps(it["x"], it["ch"][it["plot"]],
+                             min_rel=self.jump_rel.value() / 100.0)
+        self.jumps = [p for p, _step in found]
+        self._show_jumps()
+        if recompute:
+            self.recompute(fit_y=True)
+
+    def clear_jumps(self):
+        self.jumps = []
+        self._show_jumps()
+        if self.key() is not None:
+            self.recompute(fit_y=True)
+
+    def toggle_mark(self, on):
+        if on:
+            self.cancel_windows()
+            nav = self.host.nav
+            if nav.mode:          # leave zoom / pan so the click reaches the plot
+                (nav.zoom if "zoom" in str(nav.mode) else nav.pan)()
+            if self._mark_cid is None:
+                self._mark_cid = self.host.canvas.mpl_connect("button_release_event",
+                                                              self._on_mark)
+            self.status.setText("Click on the plot where the signal jumps (right click: "
+                                "remove the nearest jump).")
+        else:
+            self.cancel_mark()
+
+    def cancel_mark(self):
+        if self._mark_cid is not None:
+            self.host.canvas.mpl_disconnect(self._mark_cid)
+            self._mark_cid = None
+        if self.b_mark.isChecked():
+            self.b_mark.blockSignals(True)
+            self.b_mark.setChecked(False)
+            self.b_mark.blockSignals(False)
+
+    def _on_mark(self, event):
+        if not self.active or self.key() is None or event.xdata is None \
+                or event.inaxes not in self.host.figure.axes:
+            return
+        x = float(self.host.from_display(np.array([event.xdata]))[0])
+        if event.button == 3:
+            if self.jumps:
+                self.jumps.pop(int(np.argmin([abs(j - x) for j in self.jumps])))
+        elif event.button == 1:          # at the steepest step next to the click
+            it = self.items_by_key[self.key()]
+            self.jumps.append(B.snap_jump(it["x"], it["ch"][it["plot"]], x))
+        else:
+            return
+        self._show_jumps()
+        self.recompute(fit_y=False)
+
     # ------------------------------------------------------------- navigation
     def apply_next(self):
         k = self.key()
@@ -747,6 +946,7 @@ class BaselinePanel(QtWidgets.QWidget):
 
     def close_tool(self):
         self.cancel_windows()
+        self.cancel_mark()
         self.active = False
         self.decisions, self.keys, self.pos = {}, [], 0
         self.progress.setText("")

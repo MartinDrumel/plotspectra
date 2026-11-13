@@ -1,3 +1,5 @@
+<img src="logo/plotspectra.svg" alt="PlotSpectra logo" width="96" align="right">
+
 # PlotSpectra
 
 A Qt application to display, process and calibrate spectra and line catalogs.
@@ -36,7 +38,7 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
 ## What it does
 
 - **Files**: spectra (Hz to THz, cm⁻¹, µm, nm), AM/FM lock-in scans (X, Y, R),
-  CP-MMW chirped-pulse spectra (BlackChirp `.fft` exports), DFG scans, FT-IR
+  CP-MMW chirped-pulse spectra (BlackChirp `.fft` exports), DFG scans, TOPO scans, FT-IR
   spectra (transmission, transmittance or absorbance, including Bruker `.dpt`
   exports), multi-column tables (X and Y columns chosen in the GUI), line
   catalogs (`.cat`, `.mrg`, HITRAN `.par`).
@@ -67,11 +69,35 @@ with Anaconda), install with `pip install --no-deps …` and keep your own Qt.
   derivative), FM deviation fixed (read from the file header or typed) or
   fitted; Gaussian width optionally fixed to the Doppler width (mass and
   temperature of the molecule); all lines in the same direction (close
-  doublets). Click on the peaks to fit them (each line can be removed from the
-  table); results below the plots, with the SNR of each line (amplitude over
+  doublets). Click on the peaks to fit them (a right click on a peak, or the
+  table, removes it); zooming keeps the peaks and the fit (Reset clears them),
+  a new fit covering the view and every peak; results below the plots, with the SNR of each line (amplitude over
   the standard deviation of the residuals in a noise window, shown as a blue box
   and adjustable); baseline none, constant, linear or cubic spline; results, fit trace, residuals
   and individual lines saved in `Processed/`. DFG intensities default to µV.
+  **Keep and close** saves the fitted lines as a peak list
+  (`Processed/<spectrum>_peaks_<range>.txt`: center, height, amplitude, widths,
+  SNR), added to the Files list as a *Peak list*; the spectrum is not replaced.
+  A peak list is shown (selected file, "Show peaks as") as dashed vertical
+  lines at the centers, sticks from 0 to the fitted amplitude (own scale, on
+  the right), or sticks from the fitted baseline to the top of each peak (over
+  the spectrum).
+- **Calibrate**: the peaks come from the peak finder or from a peak list of the
+  Fit tab; the centres of the peaks found are the highest point, a parabola, or a
+  line profile fit (Gaussian, Lorentzian, Voigt: changing the profile fits the
+  same peaks again, the rms of the residuals of each profile shown).
+
+## File modes
+
+Files › File modes… chooses the kinds of files offered when loading and
+recognised automatically. Spectrum (any table: all its columns, X and Y chosen
+in the file settings), catalogs and simulated traces are always there. The
+library adds AM/FM lock-in scans, CP-MMW, DFG, TOPO and FT-IR; your own modes
+say how a file is recognised (a text of its first lines, its extension, column
+names), which columns are plotted and their units. The quickest way: load a
+new kind of file as Spectrum, choose X, Y and their units, then
+"From the selected file…". Modes are saved in `modes.json` in the PlotSpectra
+config folder (e.g. `~/.config/PlotSpectra` on Linux), which can be shared.
 
 ## Calibration references
 

@@ -23,6 +23,8 @@ import matplotlib as mpl
 from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
 import calibration as K
+import autofit as AF
+import lineshapes as LS
 
 Qt = QtCore.Qt
 
@@ -49,6 +51,49 @@ def envelope(x, y, n_bins=20000):
     return np.array(xs), np.array(ys)
 
 
+TOLERANCE_INFO = (
+    "A peak of the spectrum and a reference line are matched when\n\n"
+    "    |exp \u2212 ref| < tolerance \u00d7 exp\n\n"
+    "(relative to the experimental peak position; e.g. 1e-5 at 3000 cm-1: "
+    "\u00b10.03 cm-1).\n\n"
+    "Every reference line inside this window is matched to the peak: with dense "
+    "lines, a peak can give several pairs, the wrong ones being removed by the "
+    "outlier rejection. Choose the tolerance a bit larger than the expected error of "
+    "the frequency scale, not much more.")
+SOURCE_INFO = (
+    "Peak finder: the peaks are searched in the spectrum with the settings below.\n\n"
+    "A peak list: the lines fitted in the Fit tab and kept there (\u201cKeep and "
+    "close\u201d), loaded in the Files list or saved next to the spectrum "
+    "(Processed/<spectrum>_peaks_<range>.txt). Their fitted centers are used as they "
+    "are; the intensity limits below apply to their heights.")
+CENTRES_INFO = (
+    "How the centre of each peak found is measured:\n\n"
+    "Highest point: the data point at the extremum (precision: one step).\n\n"
+    "Parabola: a parabola through the extremum and its two neighbours "
+    "(sub-step precision, fast).\n\n"
+    "Line profile fit: each peak (with its close neighbours) is fitted with the "
+    "chosen profile (Gaussian, Lorentzian or Voigt) on a constant baseline, over "
+    "\u00b16 FWHM; the fitted centres are used. Changing the profile fits the same "
+    "peaks again (no new search), and the rms of the residuals of each profile is "
+    "shown to compare them. Slower with many peaks.")
+PROFILE_KEYS = ("gauss", "lorentz", "voigt")
+OUTLIER_INFO = (
+    "Every pair within the tolerance is used at first (the calibration may be far "
+    "off). Then, until the kept pairs no longer change:\n\n"
+    "1. the residuals r = calibrated exp \u2212 ref of all the pairs are computed with "
+    "the current fit;\n"
+    "2. their centre (median) and spread \u03c3 (1.4826 \u00d7 median absolute "
+    "deviation) are taken from the pairs kept so far: the wrong matches hardly move "
+    "them, unlike a standard deviation;\n"
+    "3. pairs with |r \u2212 centre| > k \u00d7 \u03c3 are rejected; a peak matched to "
+    "several lines keeps only the pair closest to the centre;\n"
+    "4. the fit is done again with the kept pairs.\n\n"
+    "A pair rejected early comes back if the improved fit agrees with it. With "
+    "random residuals, k = 2 keeps about 95 % of the good pairs, k = 3 about 99.7 %; "
+    "a small k also removes good pairs.\n\n"
+    "On the residual plot: faded points = rejected pairs.")
+
+
 def number_edit(text, tip=""):
     e = QtWidgets.QLineEdit(text)
     e.setToolTip(tip)
@@ -64,6 +109,7 @@ class CalibratePanel(QtWidgets.QWidget):
         self.host = host
         self.active = False
         self.spec, self.peaks, self.fit, self.ref_cache = None, None, None, {}
+        self._found, self._fits = None, {}   # peak finder output; profile fits of it
         self.refs = []
         self.cutoffs = {}         # (molecule, source) -> HITRAN cutoff, % of the strongest line
         self.gear_icon = None     # set by the host (same icon as its other gear buttons)
@@ -78,8 +124,14 @@ class CalibratePanel(QtWidgets.QWidget):
         gl.addWidget(self.spec_label)
         lay.addWidget(g)
 
-        g = QtWidgets.QGroupBox("1. Peak finder")
+        g = QtWidgets.QGroupBox("1. Peaks")
         f = QtWidgets.QFormLayout(g)
+        self.source = QtWidgets.QComboBox()
+        self.source.addItem("Peak finder (settings below)", None)
+        self.source.setToolTip("Find the peaks in the spectrum, or use a peak list kept "
+                               "from the Fit tab")
+        self.source.currentIndexChanged.connect(lambda _i: self.find_peaks())
+        f.addRow("Peaks from:", self._with_info(self.source, "Peaks from", SOURCE_INFO))
         self.snr = QtWidgets.QDoubleSpinBox()
         self.snr.setRange(0.1, 1000)
         self.snr.setValue(3.0)
@@ -93,17 +145,41 @@ class CalibratePanel(QtWidgets.QWidget):
         for text, key in (("Automatic", "auto"), ("Peaks up (absorbance, emission)", "high"),
                           ("Peaks down (transmittance)", "low")):
             self.side.addItem(text, key)
-        self.refine = QtWidgets.QCheckBox("Refine the centres (parabola, sub-point accuracy)")
-        self.refine.setChecked(True)
-        b = QtWidgets.QPushButton("Find peaks")
+        self.centres = QtWidgets.QComboBox()
+        for text, key in (("Highest point", "point"), ("Parabola (3 points)", "parabola"),
+                          ("Line profile fit", "profile")):
+            self.centres.addItem(text, key)
+        self.centres.setCurrentIndex(1)
+        self.centres.currentIndexChanged.connect(lambda _i: self._centres_changed())
+        self.profile = QtWidgets.QComboBox()
+        for key in PROFILE_KEYS:
+            self.profile.addItem(LS.PROFILES[key][0], key)
+        self.profile.setToolTip("Profile of the fit of each peak (the same peaks are fitted "
+                                "again when it changes)")
+        self.profile.currentIndexChanged.connect(lambda _i: self.fit_profiles())
+        self.profile_label = QtWidgets.QLabel("Profile:")
+        self.prominent = QtWidgets.QCheckBox("Only prominent peaks (no noise wiggles)")
+        self.prominent.setChecked(True)
+        self.prominent.setToolTip(
+            "A peak must also stand out from its own surroundings (its prominence) by the SNR "
+            "threshold x the point-to-point noise: the wiggles of the noise on a broad dip or "
+            "on the shoulder of a line are not taken as peaks")
+        b = self.b_find = QtWidgets.QPushButton("Find peaks")
         b.clicked.connect(self.find_peaks)
         self.peak_info = QtWidgets.QLabel()
+        self.peak_info.setWordWrap(True)
         f.addRow("SNR threshold:", self.snr)
         f.addRow("Window:", self.window)
         f.addRow("Peaks:", self.side)
-        f.addRow(self.refine)
+        f.addRow("Centres:", self._with_info(self.centres, "Centres", CENTRES_INFO))
+        f.addRow(self.profile_label, self.profile)
+        f.addRow(self.prominent)
         f.addRow(b)
         f.addRow(self.peak_info)
+        self.finder_widgets = (self.snr, self.window, self.side, self.centres, self.profile,
+                               self.prominent, self.b_find)
+        self.profile.setVisible(False)
+        self.profile_label.setVisible(False)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("2. Peaks used")
@@ -161,16 +237,23 @@ class CalibratePanel(QtWidgets.QWidget):
         self.outlier.setRange(0.1, 100)
         self.outlier.setValue(1.5)
         self.outlier.setToolTip("Second pass without the matches with |residual| > k sigma")
-        self.zero = QtWidgets.QCheckBox("Intercept = 0 (multiplicative correction only)")
+        self.correction = QtWidgets.QComboBox()
+        for key, text in K.CORRECTIONS.items():
+            self.correction.addItem(text, key)
+        self.correction.setToolTip(
+            "Exp - Ref = slope x Exp + intercept, corrected f = f (1 - slope) - intercept.\n"
+            "Linear: both fitted. Scale only: intercept = 0 (multiplicative). Constant "
+            "offset: slope = 0, every frequency shifted by the mean difference.")
         b = QtWidgets.QPushButton("Fit")
         b.clicked.connect(self.do_fit)
         self.fit_info = QtWidgets.QLabel()
         self.fit_info.setWordWrap(True)
         self.fit_info.setTextInteractionFlags(qenum(Qt, "TextInteractionFlag",
                                                     "TextSelectableByMouse"))
-        f.addRow("Tolerance (relative):", self.tol)
-        f.addRow("Outlier rejection (k):", self.outlier)
-        f.addRow(self.zero)
+        f.addRow("Tolerance (relative):", self._with_info(self.tol, "Tolerance", TOLERANCE_INFO))
+        f.addRow("Outlier rejection (k):", self._with_info(self.outlier, "Outlier rejection",
+                                                           OUTLIER_INFO))
+        f.addRow("Correction:", self.correction)
         f.addRow(b)
         f.addRow(self.fit_info)
         lay.addWidget(g)
@@ -195,6 +278,20 @@ class CalibratePanel(QtWidgets.QWidget):
         lay.addStretch()
 
     # ------------------------------------------------------------- opening
+    def _with_info(self, widget, title, text):
+        """The widget with an \u24d8 button showing `text` when clicked."""
+        box = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(widget, 1)
+        b = QtWidgets.QToolButton()
+        b.setText("\u24d8")
+        b.setAutoRaise(True)
+        b.setToolTip(f"What is the {title.lower()}?")
+        b.clicked.connect(lambda: QtWidgets.QMessageBox.information(self, title, text))
+        row.addWidget(b)
+        return box
+
     def spectrum(self):
         raise NotImplementedError
 
@@ -217,9 +314,18 @@ class CalibratePanel(QtWidgets.QWidget):
                                 f"{x[0]:.4f} - {x[-1]:.4f} cm<sup>-1</sup>")
         self.f_low.setText(f"{x[0]:.4f}")
         self.f_high.setText(f"{x[-1]:.4f}")
-        self.zero.setChecked(bool(x[-1] >= 1000))   # as calibration.py: through 0 above FIR
+        # as calibration.py: through 0 (scale only) above the far infrared
+        self.correction.setCurrentIndex(self.correction.findData(
+            "scale" if x[-1] >= 1000 else "linear"))
         self.load_references()
         self.fill_tree()
+        self.source.blockSignals(True)
+        while self.source.count() > 1:
+            self.source.removeItem(1)
+        for label, key in self.peak_lists():
+            self.source.addItem(label, key)
+        self.source.setCurrentIndex(0)
+        self.source.blockSignals(False)
         self.find_peaks()
 
     # ------------------------------------------------------------- user references
@@ -404,8 +510,41 @@ class CalibratePanel(QtWidgets.QWidget):
         except ValueError:
             return default
 
+    # ------------------------------------------------------------- peaks
+    def peak_lists(self):
+        """[(label, key)] of the peak lists offered instead of the peak finder."""
+        return []
+
+    def read_peak_list(self, key):
+        """(centers in cm-1, heights) of a peak list."""
+        raise NotImplementedError
+
+    def centre_text(self):
+        if self.source.currentData() is not None:
+            return f"peak list {self.source.currentText()}"
+        c = self.centres.currentData()
+        return (f"{self.profile.currentText()} profile fit" if c == "profile" else
+                "parabola" if c == "parabola" else "highest point")
+
+    def _centres_changed(self):
+        prof = self.centres.currentData() == "profile"
+        self.profile.setVisible(prof)
+        self.profile_label.setVisible(prof)
+        if prof and self._found is not None and self._found.get("refined"):
+            self.fit_profiles()          # the peaks already found: fitted, no new search
+        else:
+            self.find_peaks()
+
     def find_peaks(self):
         if self.spec is None:
+            return
+        from_list = self.source.currentData() is not None
+        for w in self.finder_widgets:
+            w.setEnabled(not from_list)
+        self.fit = None
+        if from_list:
+            self._found, self._fits = None, {}
+            self.use_peak_list()
             return
         QtWidgets.QApplication.setOverrideCursor(QtGui.QCursor(qenum(Qt, "CursorShape",
                                                                      "WaitCursor")))
@@ -413,13 +552,82 @@ class CalibratePanel(QtWidgets.QWidget):
             px, py, z, side = K.find_peaks(self.spec["x"], self.spec["y"], self.snr.value(),
                                            side=self.side.currentData(),
                                            window=self.window.value(),
-                                           refine=self.refine.isChecked())
+                                           refine=self.centres.currentData() != "point",
+                                           prominence=self.prominent.isChecked())
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        self._found = {"x": px, "y": py, "side": side,
+                       "refined": self.centres.currentData() != "point"}
+        self._fits = {}
+        if self.centres.currentData() == "profile":
+            self.fit_profiles(rescale=True)
+            return
         self.peaks = {"x": px, "y": py, "side": side}
-        self.fit = None
-        self.peak_info.setText(f"{px.size} peaks ({'up' if side == 'high' else 'down'})")
+        n_lists = self.source.count() - 1
+        self.peak_info.setText(f"{px.size} peaks ({'up' if side == 'high' else 'down'})"
+                               + (f"; {n_lists} peak list(s) available in \u201cPeaks from\u201d"
+                                  if n_lists else ""))
         self.draw(rescale=True)
+
+    def use_peak_list(self):
+        key = self.source.currentData()
+        try:
+            px, py = self.read_peak_list(key)
+        except (OSError, ValueError, IndexError) as e:
+            self.peaks = None
+            self.peak_info.setText(f"Cannot read the peak list: {e}")
+            self.draw(rescale=True)
+            return
+        ok = np.isfinite(px) & np.isfinite(py)
+        order = np.argsort(px[ok])
+        px, py = px[ok][order], py[ok][order]
+        side = "low" if py.size and np.median(py) < np.median(self.spec["y"]) else "high"
+        self.peaks = {"x": px, "y": py, "side": side}
+        self.peak_info.setText(f"{px.size} peaks from the peak list (fitted centres)")
+        self.draw(rescale=True)
+
+    def fit_profiles(self, rescale=False):
+        """Line profile fit of the peaks found (once per profile: the other
+        profiles fit the same peaks, their residuals compared)."""
+        found = self._found
+        if found is None or self.centres.currentData() != "profile" \
+                or self.source.currentData() is not None:
+            return
+        prof = self.profile.currentData()
+        x, y = self.spec["x"], self.spec["y"]
+        lines = [(float(a), float(b)) for a, b in zip(found["x"], found["y"])]
+        if prof not in self._fits:
+            args = dict(profile=prof, derivative=0, width=None, baseline="constant",
+                        direction=-1 if found["side"] == "low" else 1)
+
+            def job():
+                if not lines:
+                    return {}, {}, 0, {}, float("nan")
+                return AF.fit_groups(x, y, lines, args, AF.start_width(x, y, lines))
+            run = getattr(self.host, "run_busy", None)
+            try:
+                self._fits[prof] = (run(f"Fitting {len(lines)} peaks "
+                                        f"({self.profile.currentText()})\u2026", job)
+                                    if run else job())
+            except Exception as e:  # noqa: BLE001
+                self.peaks, self.fit = None, None
+                self.peak_info.setText(f"Cannot fit the peaks: {e}")
+                self.draw(rescale=rescale)
+                return
+        _f, _s, failed, centers, rms = self._fits[prof]
+        keep = [k for k, c in enumerate(lines) if c in centers and np.isfinite(centers[c][0])]
+        self.peaks = {"x": np.array([centers[lines[k]][0] for k in keep]),
+                      "y": np.array([lines[k][1] for k in keep]), "side": found["side"],
+                      "err": np.array([centers[lines[k]][1] for k in keep])}
+        self.fit = None
+        others = [f"{LS.PROFILES[p][0]} {r[4]:.3g}" for p, r in self._fits.items() if p != prof]
+        self.peak_info.setText(
+            f"{len(lines)} peaks ({'up' if found['side'] == 'high' else 'down'}), "
+            f"{len(keep)} fitted ({self.profile.currentText()})"
+            + (f", {failed} not fitted" if failed else "")
+            + f"; rms of the residuals {rms:.3g}"
+            + (f" (other profiles: {', '.join(others)})" if others else ""))
+        self.draw(rescale=rescale)
 
     def references(self):
         """(per-reference list of (label, freq, int, files used, cutoff %), all
@@ -473,7 +681,8 @@ class CalibratePanel(QtWidgets.QWidget):
         sp, _ = self.used_peaks()
         mp, mr = K.find_matches(allf, sp, self.value(self.tol, 1e-6))
         try:
-            fit = K.calibrate(mp, mr, self.zero.isChecked(), self.outlier.value())
+            fit = K.calibrate(mp, mr, outlier_k=self.outlier.value(),
+                              model=self.correction.currentData())
         except ValueError as e:
             self.fit = None
             self.fit_info.setText(f"{e} ({len(mp)} match(es), {len(sp)} peaks used, "
@@ -484,7 +693,8 @@ class CalibratePanel(QtWidgets.QWidget):
         before = np.std(fit["final"]["diff"], ddof=1) if len(fit["final"]["diff"]) > 1 else 0
         self.fit_info.setText(
             f"{len(mp)} matches, {fit['rejected']} rejected (> {self.outlier.value():g} "
-            f"σ)\nslope = {fit['slope']:.6e}\nintercept = {fit['intercept']:.6e} cm-1\n"
+            f"σ from the median), {K.CORRECTIONS[fit['model']].split(' (')[0]}\nslope = {fit['slope']:.6e}"
+            f"\nintercept = {fit['intercept']:.6e} cm-1\n"
             f"σ before: {before:.3e} cm-1, after: {fit['sigma']:.3e} cm-1")
         self.draw()
         return True

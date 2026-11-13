@@ -271,7 +271,7 @@ def widen_runs(mask, factor, strength=None, min_strength=0.0):
 
 
 def slice_baseline(x, y, width, lines="up", percentile=DEFAULT_PERCENTILE, k=DEFAULT_K,
-                   ignore=None, passes=SLICE_PASSES, widen=DEFAULT_WIDEN):
+                   ignore=None, passes=SLICE_PASSES, widen=DEFAULT_WIDEN, coarse=COARSE_FACTOR):
     """Baseline from slices of `width` (unit of x). Returns (baseline, info
     {"nodes", "excluded", "kept"}), "kept" = mask of the points used.
 
@@ -309,9 +309,10 @@ def slice_baseline(x, y, width, lines="up", percentile=DEFAULT_PERCENTILE, k=DEF
     sign = 1.0 if lines == "up" else -1.0     # lines above (absorbance) or below the baseline
     q = percentile if sign > 0 else 100 - percentile
     # 1. coarse first guess
-    nx, ny = _slice_nodes(xs, ys, ok, bounds_for(width * COARSE_FACTOR),
+    coarse = max(1.0, float(coarse))
+    nx, ny = _slice_nodes(xs, ys, ok, bounds_for(width * coarse),
                           lambda v: np.percentile(v, q))
-    base = _spline(nx, ny, xs, GAP_FACTOR * width * COARSE_FACTOR)
+    base = _spline(nx, ny, xs, GAP_FACTOR * width * coarse)
     noise = _slice_noise(ys, bounds)
     centers = 0.5 * (xs[bounds[:-1]] + xs[np.maximum(bounds[1:] - 1, bounds[:-1])])
     sig = np.interp(xs, centers, noise)
@@ -462,13 +463,134 @@ def keep_mask(x, n_first=0, n_last=0, windows=()):
     return mask if mask.any() else np.ones(n, dtype=bool)
 
 
+JUMP_WINDOW = 200      # points of the levels compared on each side (longer than the lines)
+JUMP_K = 8.0           # a jump is larger than this x the point-to-point noise...
+JUMP_MIN_REL = 0.05    # ... and than this fraction of the signal level
+JUMP_FLAT = 15         # points just before / after the step: flat (not a line edge)
+JUMP_FLATNESS = 0.2    # their spread (MAD) below this x the step
+
+
+def _mad(v):
+    return 1.4826 * float(np.median(np.abs(v - np.median(v))))
+
+
+def find_jumps(x, y, window=JUMP_WINDOW, k=JUMP_K, min_rel=JUMP_MIN_REL, flat=JUMP_FLAT,
+               flatness=JUMP_FLATNESS):
+    """Sudden steps of the signal level (x increasing): positions (between two
+    points, in the unit of x) and heights [(position, step)]. A jump:
+    - the medians of the `window` points before and after differ by more than
+      k x the noise and min_rel x the level (long windows: lines and saturated
+      bands, after which the signal comes back, hardly move them);
+    - the step happens over two points, and the `flat` points just before and
+      just after it are flat (spread < flatness x the step): unlike the edge of
+      a line, or slow fringes."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    n = y.size
+    w = int(max(5, min(window, n // 4)))
+    if n < 2 * w + 2 * flat + 4:
+        return []
+    noise = float(np.median(np.abs(np.diff(y)))) / 0.954 or 1e-300
+    step = max(1, w // 10)
+    idx = np.arange(w, n - w + 1, step)
+    ws = sliding_window_view(y, w)
+    left, right = np.empty(idx.size), np.empty(idx.size)
+    for a in range(0, idx.size, 20000):            # (bounded memory for long spectra)
+        b = idx[a:a + 20000]
+        left[a:a + b.size] = np.median(ws[b - w], axis=1)
+        right[a:a + b.size] = np.median(ws[b], axis=1)
+    d = right - left
+    level = np.maximum(np.abs(left), np.abs(right))
+    cand = (np.abs(d) > k * noise) & (np.abs(d) > min_rel * level)
+    out = []
+    if not cand.any():
+        return out
+    pos = np.nonzero(cand)[0]
+    for g in np.split(pos, np.nonzero(np.diff(pos) > 1)[0] + 1):
+        c = g[np.argmax(np.abs(d[g]))]
+        i, dd = idx[c], d[c]
+        lo, hi = max(flat - 1, i - w // 2), min(n - flat - 3, i + w // 2)
+        if hi <= lo:
+            continue
+        js = np.arange(lo, hi)
+        drop = (y[js + 2] - y[js]) * np.sign(dd)        # step over two points
+        for j in js[np.argsort(-drop)][:5]:              # the steepest places
+            left_pts, right_pts = y[j - flat + 1:j + 1], y[j + 2:j + 2 + flat]
+            jump = float(np.median(right_pts) - np.median(left_pts))
+            big = abs(jump) > max(k * noise, min_rel * max(abs(np.median(left_pts)),
+                                                           abs(np.median(right_pts))))
+            if np.sign(jump) == np.sign(dd) and big and \
+                    _mad(left_pts) < flatness * abs(jump) and \
+                    _mad(right_pts) < flatness * abs(jump):
+                # split between the two points of the largest single step, so that
+                # every point stays with the level it belongs to
+                p = _step_position(x, y, j + 1, 2, np.sign(dd))
+                if not out or p - out[-1][0] > (x[-1] - x[0]) * w / n:
+                    out.append((p, jump))
+                break
+    return out
+
+
+def _step_position(x, y, i, search, sign=0.0):
+    """Middle of the largest single-point step y[k+1] - y[k] (in the direction
+    `sign`, or either) for k within +/- search of index i."""
+    n = len(y)
+    lo, hi = max(0, i - search), min(n - 2, i + search)
+    k = np.arange(lo, hi + 1)
+    steps = y[k + 1] - y[k]
+    steps = steps * sign if sign else np.abs(steps)
+    m = int(k[np.argmax(steps)])
+    return float(0.5 * (x[m] + x[m + 1]))
+
+
+def snap_jump(x, y, pos, search=10):
+    """A jump marked by hand at `pos`: moved to the largest single-point step
+    within +/- search points (x increasing)."""
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if x.size < 3:
+        return float(pos)
+    i = int(np.clip(np.searchsorted(x, pos), 1, x.size - 2))
+    return _step_position(x, y, i, search)
+
+
+def _concat_previews(previews):
+    """One preview from the previews of the segments between jumps."""
+    previews = [p for p in previews if p is not None]
+    if not previews:
+        return None
+    out = {}
+    keys = []
+    for p in previews:                      # (a straight-line fallback lacks some keys)
+        keys += [k for k in p if k not in keys]
+    for key in keys:
+        vals = [p.get(key) for p in previews]
+        if any(isinstance(v, np.ndarray) for v in vals):
+            out[key] = np.concatenate([
+                v if isinstance(v, np.ndarray) else np.full(len(p["x"]), np.nan)
+                for v, p in zip(vals, previews)])
+        elif key in ("outliers", "nodes", "masked"):
+            out[key] = sum(int(v or 0) for v in vals)
+        elif key == "widest":
+            out[key] = max(int(v or 0) for v in vals)
+        else:
+            out[key] = next((v for v in vals if v is not None), None)
+    return out
+
+
 def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAULT_OUTLIER,
             n_first=0, n_last=0, windows=(), straight=False, anchor_first=False,
             anchor_last=False, method="savgol", xs=None, width1=DEFAULT_WIDTH_CM,
             width2=None, lines="up", percentile=DEFAULT_PERCENTILE, k=DEFAULT_K,
             mask_lines=False, fwhm_n=DEFAULT_FWHM_N, mode="minus1", widen=DEFAULT_WIDEN,
-            profile2="slices", env_shift=DEFAULT_ENV_SHIFT, custom=DEFAULT_CUSTOM):
+            profile2="slices", env_shift=DEFAULT_ENV_SHIFT, custom=DEFAULT_CUSTOM, jumps=(),
+            coarse=COARSE_FACTOR):
     """Baseline-correct every channel of a spectrum (same settings).
+
+    jumps: positions (unit of x) of sudden steps of the signal: the segments
+    between them are corrected separately (each its own baseline), then put
+    back together.
 
     Discarded points are removed from the result. As in main.py: when first or
     last points are discarded, the baseline is fitted on the kept points only;
@@ -478,6 +600,38 @@ def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAU
     the channel `plot`: x, raw, clean, baseline (all on the kept points) and
     "outliers".
     """
+    if jumps:
+        settings = dict(window=window, poly=poly, outlier=outlier, windows=windows,
+                        straight=straight, anchor_first=anchor_first,
+                        anchor_last=anchor_last, method=method, width1=width1,
+                        width2=width2, lines=lines, percentile=percentile, k=k,
+                        mask_lines=mask_lines, fwhm_n=fwhm_n, mode=mode, widen=widen,
+                        profile2=profile2, env_shift=env_shift, custom=custom, coarse=coarse)
+        x = np.asarray(x, dtype=float)
+        cuts = sorted(float(j) for j in jumps if x[0] < j < x[-1])
+        if cuts:
+            segs = [s for s in np.split(np.arange(len(x)), np.searchsorted(x, cuts)) if s.size]
+            xs_all = None if xs is None else np.asarray(xs, dtype=float)
+            xo, chans, previews, failed = [], {name: [] for name in ch}, [], []
+            for i, seg in enumerate(segs):
+                sub = {name: np.asarray(v, dtype=float)[seg] for name, v in ch.items()}
+                kw = dict(settings, n_first=n_first if i == 0 else 0,
+                          n_last=n_last if i == len(segs) - 1 else 0,
+                          xs=None if xs_all is None else xs_all[seg])
+                try:
+                    r = correct(x[seg], sub, plot, **kw)
+                except ValueError as e:  # no baseline possible: a straight line (reported)
+                    failed.append(str(e))
+                    r = correct(x[seg], sub, plot,
+                                **dict(kw, method="savgol", straight=True))
+                xo.append(r[0])
+                for name in chans:
+                    chans[name].append(r[1][name])
+                previews.append(r[2])
+            pv = _concat_previews(previews)
+            if pv is not None:
+                pv["segments"], pv["failed"] = len(segs), failed
+            return (np.concatenate(xo), {n: np.concatenate(v) for n, v in chans.items()}, pv)
     mask = keep_mask(x, n_first, n_last, windows)
     edges = mask if (n_first or n_last) else np.ones(len(x), dtype=bool)   # fitted points
     xf = x[edges]
@@ -492,7 +646,8 @@ def correct(x, ch, plot, window=DEFAULT_WINDOW, poly=DEFAULT_POLY, outlier=DEFAU
         for name, y in ch.items():
             yf = np.asarray(y, dtype=float)[edges]
             ignore = line_mask(yf, lines, fwhm_n) if mask_lines else None
-            b1, info = slice_baseline(xsf, yf, width1, lines, percentile, k, ignore, widen=widen)
+            b1, info = slice_baseline(xsf, yf, width1, lines, percentile, k, ignore, widen=widen,
+                                      coarse=coarse)
             if not width2:
                 b2 = None
             elif profile2 in ("min", "max"):        # local extremes, shifted by the noise
