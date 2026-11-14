@@ -1045,12 +1045,15 @@ class FitPanel(QtWidgets.QWidget):
         fm = args["fm"] or 0.0
         grp = AF.groups(lines, w0, fm)
 
+        min_snr = min(AF.MIN_FIT_SNR, self.all_snr.value())
+
         def job():
-            return AF.fit_groups(xs, ys, lines, args, w0, fm)[:3]
+            out = AF.fit_groups(xs, ys, lines, args, w0, fm, min_snr=min_snr)
+            return out[0], out[1], out[2], out[5]
         run = getattr(self.host, "run_busy", None)
         try:
-            fitted, shared, failed = (run(f"Fitting {len(lines)} lines\u2026", job) if run
-                                      else job())
+            fitted, shared, failed, rejected = (run(f"Fitting {len(lines)} lines\u2026", job)
+                                                if run else job())
         except Exception as e:  # noqa: BLE001
             self.status.setText(f"Cannot fit the lines: {e}")
             return
@@ -1063,13 +1066,49 @@ class FitPanel(QtWidgets.QWidget):
         self._warm = {"sig": self._signature(self.fit_args()), "lines": fitted,
                       "shared": shared}
         self.refit()
+        n_final, n_broad = self.drop_false_lines(w0, min_snr)
+        n_rej = len(rejected) + n_final
         note = (f"{n_found} line(s) found, {len(lines)} within the intensity limits, "
                 f"{len(grp)} group(s) fitted"
+                + (f", {n_rej} rejected (not lines: fitted depth unlike the data, too weak, "
+                   f"narrow or broad, undetermined)" if n_rej else "")
                 + (f" (starting FWHM {args['width']:.3g} {self.unit()}, Doppler)"
                    if self.all_doppler.isChecked() else "")
                 + (f", {failed} not fitted" if failed else "")
-                + (f", {n_sat} saturated line(s) skipped" if n_sat else "") + ".")
+                + (f", {n_sat} saturated line(s) skipped" if n_sat else "") + "."
+                + (f" {n_broad} line(s) much broader in the fit of all the lines: the baseline "
+                   f"does not follow the data over this range (correct the baseline first, "
+                   f"or use a spline baseline, or fit a smaller range)."
+                   if n_broad > max(2, len(self.peaks) // 10) else ""))
         self.status.setText(note + (" " + self.status.text() if self.status.text() else ""))
+
+    FINAL_REJECT = ("narrower than one point", "center not determined")
+
+    def drop_false_lines(self, width, min_snr, rounds=3):
+        """Final fit of all the lines: remove the lines put between two points
+        or whose center is not determined (autofit.check_lines; the other tests
+        were made in the fits of the groups, whose baselines are local: one
+        baseline for a whole raw scan broadens the lines instead) and fit again.
+        Returns (number removed, number of lines much broader than the others)."""
+        removed, broad = 0, 0
+        for _r in range(rounds):
+            r = self.result
+            if r is None or not self.peaks or len(self.peaks) != r["model"].n:
+                break
+            lo, hi = r["range"]
+            x, y = self.spec["x"], self.spec["y"]
+            m = (x >= lo) & (x <= hi)
+            found = AF.check_lines(x[m], y[m], r, AF._noise(y[m]), min_snr, ref_width=width,
+                                   depth=False)
+            broad = sum(1 for why in found.values() if why == "too broad")
+            bad = {i for i, why in found.items() if why in self.FINAL_REJECT}
+            if not bad:
+                break
+            self.peaks = [p for k, p in enumerate(sorted(self.peaks, key=lambda t: t[0]))
+                          if k not in bad]
+            removed += len(bad)
+            self.refit()
+        return removed, broad
 
     # ------------------------------------------------------------- refits
     @staticmethod

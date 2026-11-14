@@ -158,25 +158,106 @@ def start_width(x, y, lines, width=None):
     return float(np.median([LS.estimate_width(x, y, p) for p, _h in strong])) or 5 * step
 
 
-def fit_groups(x, y, lines, args, width, fm=0.0):
+SIGNAL_RATIO = 2.0       # fitted depth vs measured depth: beyond this factor, not a line
+MIN_FIT_SNR = 3.0        # fitted depth / noise of a line kept
+MAX_WIDTH_RATIO = 4.0    # FWHM / median FWHM of the lines kept
+
+
+def _fwhm(widths):
+    """FWHM of a profile from its widths (Voigt: Olivero's approximation)."""
+    w = [abs(float(v)) for v in widths]
+    if len(w) == 2:
+        g, lo = w
+        return 0.5346 * lo + np.sqrt(0.2166 * lo ** 2 + g ** 2)
+    return w[0] if w else 0.0
+
+
+def check_lines(x, y, r, noise, min_snr=MIN_FIT_SNR, ref_width=None, depth=True):
+    """Model indices of the fitted lines that are not real lines, with the
+    reason: {i: reason}. A line is rejected when
+    - its fitted depth at the center (fit - baseline) and the depth measured
+      in the data around it (+/- half a FWHM, at least 1.5 points) differ by
+      more than SIGNAL_RATIO or have opposite signs (a narrow line put between
+      two points, a line where the data are flat);
+    - its depth is below min_snr x noise;
+    - it is narrower than one point, or broader than MAX_WIDTH_RATIO x
+      ref_width (when given);
+    - its center or amplitude is not determined (uncertainty above the FWHM,
+      above half the amplitude).
+    First derivatives (zero at the center), or depth=False (a fit whose single
+    baseline does not follow the data, e.g. a whole raw scan): only the width
+    and errors tests."""
+    model, p, err = r["model"], r["params"], r["errors"]
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    step = float(np.median(np.diff(x))) if x.size > 1 else 1.0
+    out = {}
+    for i in range(model.n):
+        x0, amp, widths, _d, _ratio = model.peak_params(p, i)
+        w = _fwhm(widths)
+        ec = err[model.names.index((i, "Center"))]
+        ea = err[model.names.index((i, "Amplitude"))]
+        if not np.isfinite(w) or w < step:
+            out[i] = "narrower than one point"
+        elif ref_width and w > MAX_WIDTH_RATIO * ref_width:
+            out[i] = "too broad"
+        elif not (np.isfinite(ec) and ec < w):
+            out[i] = "center not determined"
+        elif not (np.isfinite(ea) and ea < 0.5 * abs(amp)):
+            out[i] = "amplitude not determined"
+        elif depth and model.derivative != 1:
+            base = float(model.baseline_curve(np.array([x0]), p, r["xref"])[0])
+            fit = float(LS.curve(r, np.array([x0]))[0]) - base
+            m = np.abs(x - x0) <= max(0.5 * w, 1.5 * step)
+            if not np.any(m):
+                out[i] = "no data at the line"
+                continue
+            seg = y[m] - base
+            meas = float(seg.max() if fit >= 0 else seg.min())
+            if abs(fit) < min_snr * noise:
+                out[i] = "weaker than the noise"
+            elif meas * fit <= 0 or not (1 / SIGNAL_RATIO <= fit / meas <= SIGNAL_RATIO):
+                out[i] = "fitted depth unlike the data"
+    return out
+
+
+def _fit_one(x, y, cl, args, reach):
+    a, b = cl[0][0] - reach, cl[-1][0] + reach
+    m = (x >= a) & (x <= b)
+    return LS.fit(x[m], y[m], [c[0] for c in cl], **dict(args, levels=[c[1] for c in cl])), m
+
+
+def fit_groups(x, y, lines, args, width, fm=0.0, min_snr=MIN_FIT_SNR):
     """Fit the lines [(position, height)] group by group (groups()), each over
     the points around it (+/- 6 FWHM). args: LS.fit keyword arguments (levels
-    from the heights). Returns ({line: {parameter: value}}, {shared parameter:
-    median value}, number of lines not fitted, {line: (center, error)}, rms
-    of the residuals over all the fitted points)."""
+    from the heights). Lines that are not real (check_lines) are left out and
+    their group fitted again without them. Returns ({line: {parameter:
+    value}}, {shared parameter: median value}, number of lines not fitted,
+    {line: (center, error)}, rms of the residuals over all the fitted points,
+    {line: reason} of the lines rejected)."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     step = float(np.median(np.diff(x))) if x.size > 1 else 1.0
     reach = 6 * width + 2 * fm + 10 * step
-    fitted, shared, centers, failed = {}, {}, {}, 0
+    noise = _noise(y)
+    fitted, shared, centers, rejected, failed = {}, {}, {}, {}, 0
     sq, npts = 0.0, 0
     for g in groups(lines, width, fm):
         cl = sorted((lines[i] for i in g), key=lambda t: t[0])
-        a, b = cl[0][0] - reach, cl[-1][0] + reach
-        m = (x >= a) & (x <= b)
-        try:
-            r = LS.fit(x[m], y[m], [c[0] for c in cl], **dict(args, levels=[c[1] for c in cl]))
-        except (ValueError, RuntimeError, np.linalg.LinAlgError):
-            failed += len(cl)
+        r = None
+        while cl:                          # again without the lines rejected
+            try:
+                r, m = _fit_one(x, y, cl, args, reach)
+            except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                failed += len(cl)
+                r = None
+                break
+            bad = check_lines(x[m], y[m], r, noise, min_snr, ref_width=width)
+            if not bad:
+                break
+            for i in sorted(bad):
+                rejected[cl[i]] = bad[i]
+            cl = [c for i, c in enumerate(cl) if i not in bad]
+            r = None
+        if r is None:
             continue
         model = r["model"]
         for (who, name), v in r["values"].items():
@@ -185,12 +266,11 @@ def fit_groups(x, y, lines, args, width, fm=0.0):
             else:
                 shared.setdefault((who, name), []).append(v)
         for i, c in enumerate(cl):
-            if (i, "Center") in model.names:
-                j = model.names.index((i, "Center"))
-                centers[c] = (float(r["params"][j]), float(r["errors"][j]))
+            j = model.names.index((i, "Center"))
+            centers[c] = (float(r["params"][j]), float(r["errors"][j]))
         res = y[m] - LS.curve(r, x[m])
         sq += float(np.sum(res ** 2))
         npts += int(m.sum())
     rms = float(np.sqrt(sq / npts)) if npts else float("nan")
     return (fitted, {k: float(np.median(v)) for k, v in shared.items()}, failed, centers,
-            rms)
+            rms, rejected)

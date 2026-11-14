@@ -602,8 +602,9 @@ class CalibratePanel(QtWidgets.QWidget):
 
             def job():
                 if not lines:
-                    return {}, {}, 0, {}, float("nan")
-                return AF.fit_groups(x, y, lines, args, AF.start_width(x, y, lines))
+                    return {}, {}, 0, {}, float("nan"), {}
+                return AF.fit_groups(x, y, lines, args, AF.start_width(x, y, lines),
+                                     min_snr=min(AF.MIN_FIT_SNR, self.snr.value()))
             run = getattr(self.host, "run_busy", None)
             try:
                 self._fits[prof] = (run(f"Fitting {len(lines)} peaks "
@@ -614,7 +615,7 @@ class CalibratePanel(QtWidgets.QWidget):
                 self.peak_info.setText(f"Cannot fit the peaks: {e}")
                 self.draw(rescale=rescale)
                 return
-        _f, _s, failed, centers, rms = self._fits[prof]
+        _f, _s, failed, centers, rms, rejected = self._fits[prof]
         keep = [k for k, c in enumerate(lines) if c in centers and np.isfinite(centers[c][0])]
         self.peaks = {"x": np.array([centers[lines[k]][0] for k in keep]),
                       "y": np.array([lines[k][1] for k in keep]), "side": found["side"],
@@ -624,6 +625,8 @@ class CalibratePanel(QtWidgets.QWidget):
         self.peak_info.setText(
             f"{len(lines)} peaks ({'up' if found['side'] == 'high' else 'down'}), "
             f"{len(keep)} fitted ({self.profile.currentText()})"
+            + (f", {len(rejected)} rejected (not lines: fitted depth unlike the data, "
+               f"too weak, narrow or broad, undetermined)" if rejected else "")
             + (f", {failed} not fitted" if failed else "")
             + f"; rms of the residuals {rms:.3g}"
             + (f" (other profiles: {', '.join(others)})" if others else ""))
