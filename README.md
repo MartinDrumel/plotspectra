@@ -129,4 +129,4 @@ elsewhere, set the environment variable `PLOTSPECTRA_REFERENCES` to its path.
 ## License
 
 PlotSpectra is free software, distributed under the GNU General Public License
-v3 or later (see `LICENSE`). Copyright (C) Marie-Aline Martin.
+v3 or later (see `LICENSE`). Copyright (C) Marie-Aline Martin, CNRS / Université Paris-Saclay.
