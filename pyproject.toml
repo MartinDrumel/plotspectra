@@ -7,7 +7,16 @@ name = "plotspectra"
 version = "0.1.0"
 description = "Qt GUI to plot, process and calibrate spectra and line catalogs"
 readme = "README.md"
+license = {text = "GPL-3.0-or-later"}
+authors = [{name = "Marie-Aline Martin"}]
 requires-python = ">=3.9"
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 dependencies = [
     "numpy",
     "matplotlib>=3.6",
@@ -16,6 +25,10 @@ dependencies = [
     "pyarrow",
     "PyQt6",
 ]
+
+[project.urls]
+Homepage = "https://github.com/MartinDrumel/plotspectra"
+Issues = "https://github.com/MartinDrumel/plotspectra/issues"
 
 [project.scripts]
 plotspectra = "plotSpectraGUI:main"

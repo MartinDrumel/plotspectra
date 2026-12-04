@@ -109,10 +109,13 @@ The reference line lists are in `CalibrationReferences/`. Files are named
 `<molecule>_<source>_<range>` (e.g. `h2o_Matsushima_FIR.txt`,
 `CO2_HITRAN_800-4400.par`) and grouped by molecule in the Calibrate tab.
 
-`SO2_HITRAN_0-650_allIso.par` is too large for this repository. Download HITRAN
-lists from <https://hitran.org/lbl/> (".par" 160-character format) and put them
-in the folder. To use a folder elsewhere, set the environment variable
-`PLOTSPECTRA_REFERENCES` to its path.
+HITRAN line lists are not distributed with PlotSpectra. Download the ones you
+need from <https://hitran.org/lbl/> (free registration; ".par" 160-character
+format), name them as above (e.g. `CH4_HITRAN_2900-3100.par`) and add them with
+"Add reference files…", or put them in the folder. Please cite HITRAN when you
+use them (I.E. Gordon et al., "The HITRAN2020 molecular spectroscopic database",
+J. Quant. Spectrosc. Radiat. Transf. 277, 107949 (2022)). To use a folder
+elsewhere, set the environment variable `PLOTSPECTRA_REFERENCES` to its path.
 
 ## Files
 
@@ -122,3 +125,8 @@ in the folder. To use a folder elsewhere, set the environment variable
 | `manipulations.py`, `duplicates.py`, `baseline.py`, `catconv.py`, `calibration.py` | processing (no GUI) |
 | `*Panel.py` | the tool tabs (duplicates, baseline, simulation, calibration) |
 | `functionsPlots.py`, `plotSpectra.py` | the original reading functions and command-line plotting script |
+
+## License
+
+PlotSpectra is free software, distributed under the GNU General Public License
+v3 or later (see `LICENSE`). Copyright (C) Marie-Aline Martin.

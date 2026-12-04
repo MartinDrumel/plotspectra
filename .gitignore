@@ -11,6 +11,9 @@ Spectra/
 Processed/
 *.pdf
 *.png
+!logo/*.png
 
-# Reference files too large for GitHub (> 50 MB)
-CalibrationReferences/SO2_HITRAN_0-650_allIso.par
+# HITRAN line lists are not distributed (download them from hitran.org)
+CalibrationReferences/*HITRAN*
+CalibrationReferences/*.par
+CalibrationReferences/CO_2000wn.txt
